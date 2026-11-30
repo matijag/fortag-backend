@@ -165,7 +165,7 @@ func securityAlerts(results []ScanResult) []securityAlert {
 	return alerts
 }
 
-func getAllScanResults(db *sql.DB) ([]ScanResult, error) {
+func getAllScanResults(db *sql.DB, includeUDP bool) ([]ScanResult, error) {
 	log.Println("DEBUG: DB query starting in getAllScanResults (SELECT hosts)")
 	rows, err := db.Query("SELECT mac, ip, hostname, custom_name, os_info, acknowledged, is_randomized, is_current, created_at, last_seen FROM hosts")
 	log.Printf("DEBUG: DB query finished in getAllScanResults (SELECT hosts, err: %v)", err)
@@ -173,6 +173,10 @@ func getAllScanResults(db *sql.DB) ([]ScanResult, error) {
 		return nil, err
 	}
 
+	services, servicesErr := containerServices()
+	if servicesErr != nil {
+		log.Printf("WARNING: Port service guesses unavailable: %v", servicesErr)
+	}
 	var results []ScanResult
 	for rows.Next() {
 		var r ScanResult
@@ -213,7 +217,8 @@ func getAllScanResults(db *sql.DB) ([]ScanResult, error) {
 		// Get ports
 		log.Printf("DEBUG: DB query starting in getAllScanResults (SELECT ports for MAC: %s)", r.MAC)
 		pRows, err := db.Query(`SELECT port, protocol, service, state, script_data, acknowledged
-			FROM ports WHERE mac = ? AND state = 'open' ORDER BY port, protocol`, r.MAC)
+			FROM ports WHERE mac = ? AND ((protocol = 'tcp' AND state = 'open') OR (protocol = 'udp' AND ?))
+			ORDER BY port, protocol`, r.MAC, includeUDP)
 		log.Printf("DEBUG: DB query finished in getAllScanResults (SELECT ports for MAC: %s, err: %v)", r.MAC, err)
 		if err == nil {
 			for pRows.Next() {
@@ -221,6 +226,15 @@ func getAllScanResults(db *sql.DB) ([]ScanResult, error) {
 				var sv, st, sd sql.NullString
 				if err := pRows.Scan(&p.Port, &p.Protocol, &sv, &st, &sd, &p.IsAcknowledged); err == nil {
 					p.Service = sv.String
+					if p.Service != "" {
+						p.ServiceSource = "scanner"
+						p.ServiceConfidence = "observed"
+					} else if guess, ok := services[serviceGuessKey(p.Port, p.Protocol)]; ok {
+						p.Service = guess.Name
+						p.ServiceSource = "etc_services"
+						p.ServiceConfidence = guess.Confidence
+						p.ServiceAmbiguous = guess.Ambiguous
+					}
 					p.State = st.String
 					p.Scripts = sd.String
 					r.Ports = append(r.Ports, p)
@@ -344,10 +358,27 @@ func main() {
 	defer mqttClient.Close()
 	log.Printf("Home Assistant approved scanner %s instance %s", identity.UUID, instanceID)
 
+	var udpScanning atomic.Bool
+	var udpResultsCurrent atomic.Bool
 	var scanEngine ScanEngine = NewNativeEngine()
+	augmentWithUDP := func(ctx context.Context, requests []PortScanRequest, primary EngineScanResult) (EngineScanResult, error) {
+		if !udpScanning.Load() {
+			return primary, nil
+		}
+		engine, ok := scanEngine.(UDPScanEngine)
+		if !ok {
+			return primary, errors.New("selected scan engine does not support UDP state scanning")
+		}
+		mqttClient.PublishProgress("scanning_udp", "")
+		udpResult, err := engine.ScanUDPBatch(ctx, requests, defaultUDPPorts)
+		if err != nil {
+			return primary, err
+		}
+		return mergeEngineScanResults(primary, udpResult)
+	}
 
 	publishCurrentState := func() error {
-		res, err := getAllScanResults(db)
+		res, err := getAllScanResults(db, udpScanning.Load() && udpResultsCurrent.Load())
 		if err != nil {
 			return fmt.Errorf("fetch scan results for state publication: %w", err)
 		}
@@ -454,6 +485,9 @@ func main() {
 				})
 				return
 			}
+			if scanResultIncludesProtocol(engineResult, "udp") {
+				udpResultsCurrent.Store(true)
+			}
 			for _, alert := range securityAlerts(processed) {
 				mqttClient.PublishAlert(alert.alertType, alert.mac, alert.extra)
 			}
@@ -483,11 +517,38 @@ func main() {
 				})
 			}
 			engineResult, scanErr := batchEngine.ScanBatch(ctx, requests)
+			if scanErr == nil {
+				var udpErr error
+				engineResult, udpErr = augmentWithUDP(ctx, requests, engineResult)
+				if udpErr != nil {
+					udpResultsCurrent.Store(false)
+					log.Printf("UDP scan failed for discovered hosts: %v", udpErr)
+					scanErrors = append(scanErrors, fmt.Sprintf("discovered hosts: UDP: %v", udpErr))
+					safeFailures = append(safeFailures, scanFailure{
+						code: "udp_scan_failed", message: "UDP state scanning did not complete",
+						detail: "TCP results were saved, but UDP state results may be stale.",
+					})
+				}
+			}
 			processResult("discovered hosts", engineResult, scanErr)
 		} else {
 			for _, ip := range discovery.Targets {
 				mqttClient.PublishProgress("scanning_ports", ip)
-				engineResult, scanErr := scanEngine.Scan(ctx, PortScanRequest{Target: ip, MAC: discoveredMACs[ip]})
+				request := PortScanRequest{Target: ip, MAC: discoveredMACs[ip]}
+				engineResult, scanErr := scanEngine.Scan(ctx, request)
+				if scanErr == nil {
+					var udpErr error
+					engineResult, udpErr = augmentWithUDP(ctx, []PortScanRequest{request}, engineResult)
+					if udpErr != nil {
+						udpResultsCurrent.Store(false)
+						log.Printf("UDP scan failed for %s: %v", ip, udpErr)
+						scanErrors = append(scanErrors, fmt.Sprintf("%s: UDP: %v", ip, udpErr))
+						safeFailures = append(safeFailures, scanFailure{
+							code: "udp_scan_failed", message: "UDP state scanning did not complete",
+							detail: "TCP results were saved, but UDP state results may be stale.",
+						})
+					}
+				}
 				processResult(ip, engineResult, scanErr)
 			}
 		}
@@ -559,21 +620,29 @@ func main() {
 			return fmt.Errorf("read targeted host port history: %w", err)
 		}
 		mqttClient.PublishProgress("scanning_ports", job.IP)
-		result, err := scanEngine.Scan(ctx, PortScanRequest{
+		request := PortScanRequest{
 			Target: job.IP, MAC: mac, PriorityPorts: priorityPorts,
 			Progress: func(progress EngineProgress) {
 				mqttClient.PublishProgress("scanning_ports", progress.Target)
 			},
-		})
+		}
+		result, err := scanEngine.Scan(ctx, request)
 		if err != nil {
 			failure := safeScanFailure("port_scan", err)
 			mqttClient.PublishScanOutcome("failed", failure.code, failure.message, failure.detail)
 			return err
 		}
+		result, udpErr := augmentWithUDP(ctx, []PortScanRequest{request}, result)
+		if udpErr != nil {
+			udpResultsCurrent.Store(false)
+		}
 		processed, err := ProcessScan(db, result)
 		if err != nil {
 			mqttClient.PublishScanOutcome("failed", "database_write_failed", "Scan results could not be saved", "The scanner database rejected the targeted result update.")
 			return err
+		}
+		if scanResultIncludesProtocol(result, "udp") {
+			udpResultsCurrent.Store(true)
 		}
 		for _, alert := range securityAlerts(processed) {
 			mqttClient.PublishAlert(alert.alertType, alert.mac, alert.extra)
@@ -586,7 +655,11 @@ func main() {
 			mqttClient.PublishScanOutcome("partial", "state_publish_failed", "Updated results could not be published", "Home Assistant may continue showing older results for this host.")
 			return err
 		}
-		mqttClient.PublishScanOutcome("success", "", "Targeted scan completed successfully", "")
+		if udpErr != nil {
+			mqttClient.PublishScanOutcome("partial", "udp_scan_failed", "UDP state scanning did not complete", "TCP results were saved, but UDP state results may be stale.")
+		} else {
+			mqttClient.PublishScanOutcome("success", "", "Targeted scan completed successfully", "")
+		}
 		return nil
 	}
 
@@ -621,7 +694,7 @@ func main() {
 			log.Printf("ERROR: Publish state after identity collection: %v", err)
 		}
 		if err := mqttClient.PublishReportedConfig(
-			collectorRevision.Load().(string), collectors.Effective(), collectors.Health(), nil, nil,
+			collectorRevision.Load().(string), collectors.Effective(), collectors.Health(), udpScanning.Load(), nil, nil,
 		); err != nil {
 			log.Printf("ERROR: Publish collector configuration: %v", err)
 		}
@@ -641,8 +714,14 @@ func main() {
 				unsupported = append(unsupported, "automatic_targeted_scans."+source)
 			}
 		}
+		if udpScanning.Swap(config.UDPScanning) != config.UDPScanning {
+			udpResultsCurrent.Store(false)
+		}
 		collectorRevision.Store(config.Revision)
-		return mqttClient.PublishReportedConfig(config.Revision, collectors.Effective(), collectors.Health(), nil, unsupported)
+		if err := publishCurrentState(); err != nil {
+			log.Printf("ERROR: Publish state after configuration change: %v", err)
+		}
+		return mqttClient.PublishReportedConfig(config.Revision, collectors.Effective(), collectors.Health(), udpScanning.Load(), nil, unsupported)
 	}); err != nil {
 		log.Fatalf("Subscribe to desired scanner configuration: %v", err)
 	}

@@ -39,8 +39,11 @@ Publishes the full state of the network scan. This message is published with the
           "ports": [
             {
               "port": "integer",
-              "protocol": "string (e.g., 'tcp')",
+              "protocol": "string ('tcp' or 'udp')",
               "service": "string (e.g., 'ssh')",
+              "service_source": "scanner | etc_services (optional)",
+              "service_confidence": "observed | high | medium | low (optional)",
+              "service_ambiguous": "boolean (optional)",
               "state": "string (e.g., 'open')",
               "scripts": "string (concatenated script output)",
               "is_new": "boolean",
@@ -57,11 +60,18 @@ Publishes the full state of the network scan. This message is published with the
     }
     ```
 
-Only ports whose latest successful host scan reports exact state `open`
-are included in scanner state. Closed and filtered observations remain in
-SQLite as history but are not published as current exposure. A transition from
-any non-open state back to `open` is emitted as a new, unacknowledged port
-exposure.
+TCP ports are included in scanner state only when their latest successful scan
+reports exact state `open`. When bounded UDP scanning is enabled, every port in
+the fixed UDP policy is published with state `open`, `closed`, `filtered`, or
+`open_or_filtered`; silence is never reported as confirmed open. Only a
+transition to exact `open` creates a new unacknowledged exposure.
+
+When the scanner has not identified a service directly, it may use the runtime
+container's `/etc/services` entry as a non-authoritative port-name guess.
+`high` means a well-known system port below 1024, `medium` means a registered
+port, and `low` means a dynamic/private-range or ambiguous assignment. These
+labels describe confidence in the conventional port assignment, not proof of
+the service actually listening on the device.
 
 #### `fortag/scanner/progress`
 Publishes real-time scanning progress updates.
@@ -268,8 +278,9 @@ integration approves only registrations advertising `api_version: 3`,
 mixed. Registration also advertises a bounded `capabilities` array; consumers
 must ignore unknown capability names.
 
-Frontend `1.2.0b2` additionally requires the `home_assistant_registry`
-capability and therefore pairs with backend `1.2.0-rc.2` or newer.
+Frontend `1.2.0b3` additionally requires the `home_assistant_registry` and
+`udp_state_scan` capabilities and therefore pairs with backend `1.2.0-rc.4` or
+newer.
 
 The retained state payload adds a selected identity and at most 16 active
 observations per host:
@@ -313,6 +324,7 @@ Home Assistant publishes the complete retained desired configuration to
   "revision": "4c45ca55-d61d-43e6-83c8-492bfebab2b4",
   "collectors": {"mdns": true, "ssdp": true},
   "automatic_targeted_scans": {"dhcp": false, "ipv6_ndp": false},
+  "udp_scanning": false,
   "updated_at": "2026-11-13T12:00:00Z"
 }
 ```
@@ -328,7 +340,13 @@ configuration. It publishes retained reported configuration at QoS 1:
   "scanner_uuid": "8dff77be-651f-49d0-90dd-f9dc1ed7db59",
   "instance_id": "a36c69e4-3432-4c97-b1b4-7085e9d989df",
   "revision": "4c45ca55-d61d-43e6-83c8-492bfebab2b4",
-  "effective": {"collectors":{"mdns":true,"ssdp":true}},
+  "effective": {"collectors":{"mdns":true,"ssdp":true},"udp_scanning":false},
+  "limits": {
+    "udp_ports": [53,67,68,69,123,137,138,161,162,500,514,520,1900,4500,5353],
+    "udp_rate_per_second": 100,
+    "udp_timeout_ms": 750,
+    "udp_payload_bytes": 1
+  },
   "collector_health": {
     "mdns": {"status":"running","updated_at":"2026-11-13T12:00:00Z"},
     "ssdp": {"status":"running","updated_at":"2026-11-13T12:00:00Z"}
@@ -341,6 +359,13 @@ configuration. It publishes retained reported configuration at QoS 1:
 
 Collector health statuses are `disabled`, `running`, `degraded`, or
 `unavailable`; absence of observations never implies that a protocol is absent.
+
+UDP scanning is disabled by default. When enabled, routine and targeted jobs
+send one neutral zero byte to the fixed reported port policy. A reply confirms
+`open`; ICMP/socket errors may confirm `closed` or `filtered`; silence becomes
+`open_or_filtered`. Fortag sends no protocol-specific UDP payload, performs no
+service identification, and requires no Nmap knowledge or database. Progress
+uses `scanning_udp` while this bounded phase is active.
 
 Home Assistant publishes convergent device-registry knowledge to
 `fortag/scanners/{scanner_uuid}/desired/identity` at QoS 1 with retain enabled:

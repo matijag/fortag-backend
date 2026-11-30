@@ -133,7 +133,7 @@ func (e *NaabuEngine) Scan(ctx context.Context, request PortScanRequest) (Engine
 		return EngineScanResult{}, err
 	}
 
-	host := ObservedHost{IP: request.Target, MAC: mac, ClearMissingMetadata: true}
+	host := ObservedHost{IP: request.Target, MAC: mac, ScannedProtocols: []string{"tcp"}, ClearMissingMetadata: true}
 	seen := make(map[int]bool)
 	for _, line := range lines {
 		var item naabuJSONResult

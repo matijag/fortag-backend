@@ -246,7 +246,7 @@ func (e *NativeEngine) ScanBatch(ctx context.Context, requests []PortScanRequest
 	}
 	result := EngineScanResult{Hosts: make([]ObservedHost, 0, len(requests))}
 	for _, request := range requests {
-		host := ObservedHost{IP: request.Target, MAC: macs[request.Target], ClearMissingMetadata: true}
+		host := ObservedHost{IP: request.Target, MAC: macs[request.Target], ScannedProtocols: []string{"tcp"}, ClearMissingMetadata: true}
 		for _, port := range openByTarget[request.Target] {
 			host.Ports = append(host.Ports, ObservedPort{Port: port, Protocol: "tcp", State: "open"})
 		}
@@ -474,3 +474,4 @@ func (e *NativeEngine) engineError(kind EngineErrorKind, op, target string, err 
 
 var _ ScanEngine = (*NativeEngine)(nil)
 var _ BatchScanEngine = (*NativeEngine)(nil)
+var _ UDPScanEngine = (*NativeEngine)(nil)

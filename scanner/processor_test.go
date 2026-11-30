@@ -115,6 +115,40 @@ func TestGenerateFingerprintUsesOnlyOpenPorts(t *testing.T) {
 	if generateFingerprint("device", openOnly) != generateFingerprint("device", withClosed) {
 		t.Fatal("closed or filtered ports changed the device fingerprint")
 	}
+	withUDP := append(append([]ObservedPort{}, openOnly...), ObservedPort{Port: 53, Protocol: "udp", State: "open"})
+	if generateFingerprint("device", openOnly) != generateFingerprint("device", withUDP) {
+		t.Fatal("UDP state changed the TCP identity fingerprint")
+	}
+}
+
+func TestProcessScanKeepsTCPAndUDPReconciliationSeparate(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(schema); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ProcessScan(db, EngineScanResult{Hosts: []ObservedHost{{
+		MAC: "00:11:22:33:44:55", IP: "192.168.1.50", ScannedProtocols: []string{"tcp", "udp"},
+		Ports: []ObservedPort{{Port: 80, Protocol: "tcp", State: "open"}, {Port: 53, Protocol: "udp", State: "open"}, {Port: 123, Protocol: "udp", State: "open_or_filtered"}},
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ProcessScan(db, EngineScanResult{Hosts: []ObservedHost{{
+		MAC: "00:11:22:33:44:55", IP: "192.168.1.50", ScannedProtocols: []string{"tcp"},
+		Ports: []ObservedPort{{Port: 80, Protocol: "tcp", State: "open"}},
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	var udpState string
+	if err := db.QueryRow("SELECT state FROM ports WHERE mac = ? AND port = 53 AND protocol = 'udp'", "00:11:22:33:44:55").Scan(&udpState); err != nil {
+		t.Fatal(err)
+	}
+	if udpState != "open" {
+		t.Fatalf("TCP-only scan changed UDP state to %q", udpState)
+	}
 }
 
 func TestProcessScanPreservesKnownMetadataWhenNewScanIsEmpty(t *testing.T) {

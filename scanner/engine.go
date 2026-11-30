@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 )
 
@@ -19,6 +20,12 @@ type ScanEngine interface {
 // while preserving ScanEngine for adapters that only support one target.
 type BatchScanEngine interface {
 	ScanBatch(context.Context, []PortScanRequest) (EngineScanResult, error)
+}
+
+// UDPScanEngine classifies a bounded, explicit UDP port policy without service
+// probes or identification.
+type UDPScanEngine interface {
+	ScanUDPBatch(context.Context, []PortScanRequest, []int) (EngineScanResult, error)
 }
 
 type EngineCapabilities struct {
@@ -68,6 +75,7 @@ type ObservedHost struct {
 	Hostname             string
 	OS                   string
 	Ports                []ObservedPort
+	ScannedProtocols     []string
 	ClearMissingMetadata bool
 }
 
@@ -82,6 +90,36 @@ type ObservedPort struct {
 type ObservedScript struct {
 	ID     string
 	Output string
+}
+
+func mergeEngineScanResults(primary, supplemental EngineScanResult) (EngineScanResult, error) {
+	byTarget := make(map[string]int, len(primary.Hosts))
+	for index := range primary.Hosts {
+		byTarget[primary.Hosts[index].IP] = index
+	}
+	for _, host := range supplemental.Hosts {
+		index, ok := byTarget[host.IP]
+		if !ok {
+			return EngineScanResult{}, fmt.Errorf("supplemental result contains unknown host %s", host.IP)
+		}
+		if primary.Hosts[index].MAC != "" && host.MAC != "" && primary.Hosts[index].MAC != host.MAC {
+			return EngineScanResult{}, errors.New("supplemental result MAC does not match primary result")
+		}
+		primary.Hosts[index].Ports = append(primary.Hosts[index].Ports, host.Ports...)
+		primary.Hosts[index].ScannedProtocols = append(primary.Hosts[index].ScannedProtocols, host.ScannedProtocols...)
+	}
+	return primary, nil
+}
+
+func scanResultIncludesProtocol(result EngineScanResult, protocol string) bool {
+	for _, host := range result.Hosts {
+		for _, scanned := range host.ScannedProtocols {
+			if scanned == protocol {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type EngineErrorKind string

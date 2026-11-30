@@ -261,7 +261,7 @@ autoRangeCompleted:
 	for {
 		select {
 		case progress := <-progressChan:
-			if progress.Status != "scanning_hosts" && progress.Status != "scanning_ports" {
+			if progress.Status != "scanning_hosts" && progress.Status != "scanning_ports" && progress.Status != "scanning_udp" {
 				continue
 			}
 			if progress.QoS != 1 {

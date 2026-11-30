@@ -285,7 +285,7 @@ func (e *NmapEngine) engineError(kind EngineErrorKind, op, target string, err er
 func (run nmapRun) toEngineResult() EngineScanResult {
 	result := EngineScanResult{Hosts: make([]ObservedHost, 0, len(run.Hosts))}
 	for _, host := range run.Hosts {
-		observed := ObservedHost{}
+		observed := ObservedHost{ScannedProtocols: []string{"tcp"}}
 		for _, address := range host.Addresses {
 			switch address.AddrType {
 			case "mac":

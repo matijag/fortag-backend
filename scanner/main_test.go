@@ -156,15 +156,24 @@ func TestGetAllScanResultsPublishesOnlyOpenPorts(t *testing.T) {
 		INSERT INTO ports (mac, port, protocol, service, state) VALUES
 		('00:11:22:33:44:55', 80, 'tcp', 'http', 'open'),
 		('00:11:22:33:44:55', 22, 'tcp', 'ssh', 'closed'),
-		('00:11:22:33:44:55', 443, 'tcp', 'https', 'filtered')`); err != nil {
+		('00:11:22:33:44:55', 443, 'tcp', 'https', 'filtered'),
+		('00:11:22:33:44:55', 53, 'udp', '', 'open'),
+		('00:11:22:33:44:55', 123, 'udp', '', 'open_or_filtered')`); err != nil {
 		t.Fatal(err)
 	}
-	results, err := getAllScanResults(db)
+	results, err := getAllScanResults(db, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(results) != 1 || len(results[0].Ports) != 1 || results[0].Ports[0].Port != 80 {
 		t.Fatalf("published ports = %#v, want only 80/tcp open", results)
+	}
+	results, err = getAllScanResults(db, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results[0].Ports) != 3 {
+		t.Fatalf("UDP-enabled ports = %#v, want open TCP plus both UDP states", results[0].Ports)
 	}
 }
 
@@ -181,7 +190,7 @@ func TestGetAllScanResultsClosesHostRowsBeforeNestedQueries(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := getAllScanResults(db)
+		_, err := getAllScanResults(db, false)
 		done <- err
 	}()
 	select {

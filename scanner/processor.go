@@ -31,19 +31,22 @@ type ScanResult struct {
 }
 
 type PortResult struct {
-	Port           int    `json:"port"`
-	Protocol       string `json:"protocol"`
-	Service        string `json:"service"`
-	State          string `json:"state"`
-	Scripts        string `json:"scripts"`
-	IsNew          bool   `json:"is_new"`
-	IsAcknowledged bool   `json:"is_acknowledged"`
+	Port              int    `json:"port"`
+	Protocol          string `json:"protocol"`
+	Service           string `json:"service"`
+	ServiceSource     string `json:"service_source,omitempty"`
+	ServiceConfidence string `json:"service_confidence,omitempty"`
+	ServiceAmbiguous  bool   `json:"service_ambiguous,omitempty"`
+	State             string `json:"state"`
+	Scripts           string `json:"scripts"`
+	IsNew             bool   `json:"is_new"`
+	IsAcknowledged    bool   `json:"is_acknowledged"`
 }
 
 func generateFingerprint(hostname string, ports []ObservedPort) string {
 	var portStrings []string
 	for _, p := range ports {
-		if p.State != "open" {
+		if p.State != "open" || p.Protocol != "tcp" {
 			continue
 		}
 		portStrings = append(portStrings, fmt.Sprintf("%d/%s", p.Port, p.Protocol))
@@ -206,9 +209,18 @@ func ProcessScan(db *sql.DB, run EngineScanResult) ([]ScanResult, error) {
 		if err := portRows.Close(); err != nil {
 			return nil, fmt.Errorf("close known-port rows for host %s: %w", mac, err)
 		}
-		if _, err := tx.Exec(`UPDATE ports SET state = 'closed', last_seen = CURRENT_TIMESTAMP
-			WHERE mac = ? AND state = 'open'`, mac); err != nil {
-			return nil, fmt.Errorf("close ports no longer observed for host %s: %w", mac, err)
+		scannedProtocols := host.ScannedProtocols
+		if len(scannedProtocols) == 0 {
+			scannedProtocols = []string{"tcp"}
+		}
+		for _, protocol := range scannedProtocols {
+			if protocol != "tcp" && protocol != "udp" {
+				return nil, fmt.Errorf("unsupported scanned protocol %q for host %s", protocol, mac)
+			}
+			if _, err := tx.Exec(`UPDATE ports SET state = 'closed', last_seen = CURRENT_TIMESTAMP
+				WHERE mac = ? AND protocol = ? AND state = 'open'`, mac, protocol); err != nil {
+				return nil, fmt.Errorf("close %s ports no longer observed for host %s: %w", protocol, mac, err)
+			}
 		}
 
 		// Process every explicit engine port state for history, but publish and

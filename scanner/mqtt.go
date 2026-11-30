@@ -173,7 +173,7 @@ func (m *MQTTClient) presencePayload(status string) string {
 		"api_version":     mqttAPIVersion,
 		"config_schema":   configSchemaVersion,
 		"progress_schema": progressSchemaVersion,
-		"capabilities":    []string{"identity_observations", "home_assistant_registry", "mdns", "ssdp", "targeted_scans", "scheduler_progress"},
+		"capabilities":    []string{"identity_observations", "home_assistant_registry", "mdns", "ssdp", "targeted_scans", "scheduler_progress", "udp_state_scan"},
 	})
 	return string(payload)
 }
@@ -263,7 +263,7 @@ func (m *MQTTClient) publishRegistration() error {
 		"scan_range":      scanRange,
 		"config_schema":   configSchemaVersion,
 		"progress_schema": progressSchemaVersion,
-		"capabilities":    []string{"identity_observations", "home_assistant_registry", "mdns", "ssdp", "targeted_scans", "scheduler_progress"},
+		"capabilities":    []string{"identity_observations", "home_assistant_registry", "mdns", "ssdp", "targeted_scans", "scheduler_progress", "udp_state_scan"},
 	}
 	if err := m.publish(fmt.Sprintf("fortag/discovery/%s/info", m.scannerUUID), 1, true, info); err != nil {
 		return err
@@ -450,6 +450,7 @@ type desiredScannerConfig struct {
 	Revision               string          `json:"revision"`
 	Collectors             map[string]bool `json:"collectors"`
 	AutomaticTargetedScans map[string]bool `json:"automatic_targeted_scans"`
+	UDPScanning            bool            `json:"udp_scanning"`
 	Unsupported            []string        `json:"-"`
 }
 
@@ -472,7 +473,7 @@ func (m *MQTTClient) SubscribeDesiredConfig(apply func(desiredScannerConfig) err
 		}
 		known := map[string]bool{
 			"schema_version": true, "scanner_uuid": true, "revision": true,
-			"collectors": true, "automatic_targeted_scans": true, "updated_at": true,
+			"collectors": true, "automatic_targeted_scans": true, "udp_scanning": true, "updated_at": true,
 		}
 		for name := range raw {
 			if !known[name] {
@@ -525,7 +526,7 @@ func (m *MQTTClient) SubscribeHARegistry(apply func(HARegistrySnapshot) error) e
 	return token.Error()
 }
 
-func (m *MQTTClient) PublishReportedConfig(revision string, effective map[string]bool, health map[string]collectorHealth, configErrors map[string]string, unsupported []string) error {
+func (m *MQTTClient) PublishReportedConfig(revision string, effective map[string]bool, health map[string]collectorHealth, udpScanning bool, configErrors map[string]string, unsupported []string) error {
 	if configErrors == nil {
 		configErrors = map[string]string{}
 	}
@@ -533,11 +534,15 @@ func (m *MQTTClient) PublishReportedConfig(revision string, effective map[string
 		unsupported = []string{}
 	}
 	payload := map[string]any{
-		"schema_version":   configSchemaVersion,
-		"scanner_uuid":     m.scannerUUID,
-		"instance_id":      m.instanceID,
-		"revision":         revision,
-		"effective":        map[string]any{"collectors": effective},
+		"schema_version": configSchemaVersion,
+		"scanner_uuid":   m.scannerUUID,
+		"instance_id":    m.instanceID,
+		"revision":       revision,
+		"effective":      map[string]any{"collectors": effective, "udp_scanning": udpScanning},
+		"limits": map[string]any{
+			"udp_ports": defaultUDPPorts, "udp_rate_per_second": nativeUDPRate,
+			"udp_timeout_ms": nativeUDPTimeout.Milliseconds(), "udp_payload_bytes": 1,
+		},
 		"collector_health": health,
 		"errors":           configErrors,
 		"unsupported":      unsupported,
