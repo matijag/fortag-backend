@@ -6,7 +6,54 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestInitDBAllowsReadsDuringWriteTransaction(t *testing.T) {
+	db, err := initDB(filepath.Join(t.TempDir(), "wal.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	var journalMode string
+	if err := db.QueryRow("PRAGMA journal_mode").Scan(&journalMode); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.EqualFold(journalMode, "wal") {
+		t.Fatalf("journal mode = %q, want wal", journalMode)
+	}
+
+	if _, err := db.Exec("INSERT INTO config (key, value) VALUES ('scan_range', '192.168.1.0/24')"); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("UPDATE config SET value = '192.168.2.0/24' WHERE key = 'scan_range'"); err != nil {
+		t.Fatal(err)
+	}
+
+	readDone := make(chan error, 1)
+	go func() {
+		var value string
+		err := db.QueryRow("SELECT value FROM config WHERE key = 'scan_range'").Scan(&value)
+		if err == nil && value != "192.168.1.0/24" {
+			err = fmt.Errorf("concurrent reader saw %q, want committed value", value)
+		}
+		readDone <- err
+	}()
+	select {
+	case err := <-readDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("read was blocked by an active write transaction")
+	}
+}
 
 const legacySchema = `
 CREATE TABLE hosts (

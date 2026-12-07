@@ -428,6 +428,15 @@ func initDB(dbPath string) (*sql.DB, error) {
 		db.Close()
 		return nil, err
 	}
+	var journalMode string
+	if err := db.QueryRow("PRAGMA journal_mode = WAL").Scan(&journalMode); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("enable WAL journal mode: %w", err)
+	}
+	if !strings.EqualFold(journalMode, "wal") {
+		db.Close()
+		return nil, fmt.Errorf("enable WAL journal mode: SQLite selected %q", journalMode)
+	}
 
 	return db, nil
 }
