@@ -55,7 +55,18 @@ CREATE TABLE IF NOT EXISTS config (
 );
 `
 
-const currentSchemaVersion = 4
+const currentSchemaVersion = 5
+
+const tcpContentResultSchema = `
+CREATE TABLE tcp_content_results (
+    mac TEXT NOT NULL, port INTEGER NOT NULL,
+    handler TEXT NOT NULL CHECK (handler IN ('http', 'https')),
+    collected_at DATETIME NOT NULL, status TEXT NOT NULL,
+    truncated BOOLEAN NOT NULL DEFAULT FALSE,
+    display_text TEXT NOT NULL,
+    PRIMARY KEY (mac, port),
+    FOREIGN KEY (mac) REFERENCES hosts(mac) ON DELETE CASCADE
+);`
 
 const scannerIdentitySchema = `
 CREATE TABLE scanner_identity (
@@ -280,6 +291,13 @@ func migrateToVersion4(tx *sql.Tx) error {
 	return nil
 }
 
+func migrateToVersion5(tx *sql.Tx) error {
+	if _, err := tx.Exec(tcpContentResultSchema); err != nil {
+		return fmt.Errorf("create TCP content results: %w", err)
+	}
+	return nil
+}
+
 func getScannerIdentity(db *sql.DB) (ScannerIdentity, error) {
 	var identity ScannerIdentity
 	err := db.QueryRow(`SELECT scanner_uuid, scanner_name, previous_uuid,
@@ -405,6 +423,17 @@ func migrateSchema(db *sql.DB) error {
 		}
 		if _, err := tx.Exec("PRAGMA user_version = 4"); err != nil {
 			return fmt.Errorf("record schema version 4: %w", err)
+		}
+		version = 4
+	}
+
+	if version < 5 {
+		log.Println("Migrating database schema from version 4 to 5")
+		if err := migrateToVersion5(tx); err != nil {
+			return fmt.Errorf("migrate schema from version 4 to 5: %w", err)
+		}
+		if _, err := tx.Exec("PRAGMA user_version = 5"); err != nil {
+			return fmt.Errorf("record schema version 5: %w", err)
 		}
 	}
 

@@ -32,8 +32,9 @@ var targetedJobSources = map[string]bool{"user": true, "dhcp": true, "ipv6_ndp":
 type ScanJobKind string
 
 const (
-	ScanJobRoutine  ScanJobKind = "routine"
-	ScanJobTargeted ScanJobKind = "targeted"
+	ScanJobRoutine    ScanJobKind = "routine"
+	ScanJobTargeted   ScanJobKind = "targeted"
+	ScanJobTCPContent ScanJobKind = "tcp_content"
 )
 
 type ScanJob struct {
@@ -41,6 +42,7 @@ type ScanJob struct {
 	Kind          ScanJobKind `json:"kind"`
 	MAC           string      `json:"mac,omitempty"`
 	IP            string      `json:"ip,omitempty"`
+	Port          int         `json:"port,omitempty"`
 	Source        string      `json:"source"`
 	CreatedAt     time.Time   `json:"created_at"`
 	ExpiresAt     time.Time   `json:"expires_at,omitempty"`
@@ -210,6 +212,53 @@ func (s *ScanScheduler) EnqueueTarget(mac, ip, source string) (ScanJob, error) {
 	return job, nil
 }
 
+func (s *ScanScheduler) EnqueueTCPContent(mac, ip string, port int, source string) (ScanJob, error) {
+	if port != 80 && port != 443 {
+		return ScanJob{}, errors.New("TCP content collection supports only ports 80 and 443")
+	}
+	if source != "user" && source != "automatic" {
+		return ScanJob{}, errors.New("invalid TCP content job source")
+	}
+	if !s.hasApproval() {
+		return ScanJob{}, ErrApprovalRequired
+	}
+	if err := s.validateTarget(ip); err != nil {
+		return ScanJob{}, err
+	}
+	now := s.now().UTC()
+	job := ScanJob{ID: uuid.NewString(), Kind: ScanJobTCPContent, MAC: strings.ToUpper(strings.TrimSpace(mac)), IP: strings.TrimSpace(ip), Port: port, Source: source, CreatedAt: now, ExpiresAt: now.Add(targetedJobLifetime)}
+	key := fmt.Sprintf("%s:%d", targetJobKey(job.MAC, job.IP), port)
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return ScanJob{}, ErrSchedulerStopped
+	}
+	s.purgeLocked(now)
+	if s.active != nil && s.active.Kind == ScanJobTCPContent && fmt.Sprintf("%s:%d", targetJobKey(s.active.MAC, s.active.IP), s.active.Port) == key {
+		s.mu.Unlock()
+		return ScanJob{}, ErrTargetQueued
+	}
+	for _, queued := range s.queue {
+		if queued.Kind == ScanJobTCPContent && fmt.Sprintf("%s:%d", targetJobKey(queued.MAC, queued.IP), queued.Port) == key {
+			s.mu.Unlock()
+			return ScanJob{}, ErrTargetQueued
+		}
+	}
+	if len(s.queue) >= maxTargetedScanQueue {
+		s.mu.Unlock()
+		return ScanJob{}, ErrTargetQueueFull
+	}
+	job.QueuePosition = len(s.queue) + 1
+	s.queue = append(s.queue, job)
+	snapshot, observer := s.snapshotLocked(), s.observer
+	s.mu.Unlock()
+	s.signal()
+	if observer != nil {
+		observer(snapshot)
+	}
+	return job, nil
+}
+
 func (s *ScanScheduler) run() {
 	defer close(s.done)
 	for {
@@ -288,7 +337,7 @@ func (s *ScanScheduler) snapshotLocked() SchedulerSnapshot {
 func (s *ScanScheduler) purgeLocked(now time.Time) {
 	kept := s.queue[:0]
 	for _, job := range s.queue {
-		if job.Kind != ScanJobTargeted || now.Before(job.ExpiresAt) {
+		if job.Kind == ScanJobRoutine || now.Before(job.ExpiresAt) {
 			kept = append(kept, job)
 		}
 	}

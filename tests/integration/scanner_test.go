@@ -135,8 +135,8 @@ func TestScannerEndToEnd(t *testing.T) {
 		if state["scanner_version"] != "integration-test" {
 			t.Fatalf("Initial state has scanner version %v, want integration-test", state["scanner_version"])
 		}
-		if state["schema_version"] != float64(4) {
-			t.Fatalf("Initial state has schema version %v, want 4", state["schema_version"])
+		if state["schema_version"] != float64(5) {
+			t.Fatalf("Initial state has schema version %v, want 5", state["schema_version"])
 		}
 		if state["scanner_uuid"] != scannerUUID {
 			t.Fatalf("Initial state scanner UUID = %v, want %s", state["scanner_uuid"], scannerUUID)

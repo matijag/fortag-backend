@@ -173,7 +173,7 @@ func (m *MQTTClient) presencePayload(status string) string {
 		"api_version":     mqttAPIVersion,
 		"config_schema":   configSchemaVersion,
 		"progress_schema": progressSchemaVersion,
-		"capabilities":    []string{"identity_observations", "home_assistant_registry", "mdns", "ssdp", "targeted_scans", "scheduler_progress", "udp_state_scan"},
+		"capabilities":    []string{"identity_observations", "home_assistant_registry", "mdns", "ssdp", "targeted_scans", "scheduler_progress", "udp_state_scan", "tcp_content_scan"},
 	})
 	return string(payload)
 }
@@ -263,7 +263,7 @@ func (m *MQTTClient) publishRegistration() error {
 		"scan_range":      scanRange,
 		"config_schema":   configSchemaVersion,
 		"progress_schema": progressSchemaVersion,
-		"capabilities":    []string{"identity_observations", "home_assistant_registry", "mdns", "ssdp", "targeted_scans", "scheduler_progress", "udp_state_scan"},
+		"capabilities":    []string{"identity_observations", "home_assistant_registry", "mdns", "ssdp", "targeted_scans", "scheduler_progress", "udp_state_scan", "tcp_content_scan"},
 	}
 	if err := m.publish(fmt.Sprintf("fortag/discovery/%s/info", m.scannerUUID), 1, true, info); err != nil {
 		return err
@@ -451,6 +451,7 @@ type desiredScannerConfig struct {
 	Collectors             map[string]bool `json:"collectors"`
 	AutomaticTargetedScans map[string]bool `json:"automatic_targeted_scans"`
 	UDPScanning            bool            `json:"udp_scanning"`
+	AutomaticTCPContent    bool            `json:"automatic_tcp_content"`
 	Unsupported            []string        `json:"-"`
 }
 
@@ -473,7 +474,7 @@ func (m *MQTTClient) SubscribeDesiredConfig(apply func(desiredScannerConfig) err
 		}
 		known := map[string]bool{
 			"schema_version": true, "scanner_uuid": true, "revision": true,
-			"collectors": true, "automatic_targeted_scans": true, "udp_scanning": true, "updated_at": true,
+			"collectors": true, "automatic_targeted_scans": true, "udp_scanning": true, "automatic_tcp_content": true, "updated_at": true,
 		}
 		for name := range raw {
 			if !known[name] {
@@ -526,7 +527,7 @@ func (m *MQTTClient) SubscribeHARegistry(apply func(HARegistrySnapshot) error) e
 	return token.Error()
 }
 
-func (m *MQTTClient) PublishReportedConfig(revision string, effective map[string]bool, health map[string]collectorHealth, udpScanning bool, configErrors map[string]string, unsupported []string) error {
+func (m *MQTTClient) PublishReportedConfig(revision string, effective map[string]bool, health map[string]collectorHealth, udpScanning, automaticTCPContent bool, configErrors map[string]string, unsupported []string) error {
 	if configErrors == nil {
 		configErrors = map[string]string{}
 	}
@@ -538,10 +539,11 @@ func (m *MQTTClient) PublishReportedConfig(revision string, effective map[string
 		"scanner_uuid":   m.scannerUUID,
 		"instance_id":    m.instanceID,
 		"revision":       revision,
-		"effective":      map[string]any{"collectors": effective, "udp_scanning": udpScanning},
+		"effective":      map[string]any{"collectors": effective, "udp_scanning": udpScanning, "automatic_tcp_content": automaticTCPContent},
 		"limits": map[string]any{
 			"udp_ports": defaultUDPPorts, "udp_rate_per_second": nativeUDPRate,
 			"udp_timeout_ms": nativeUDPTimeout.Milliseconds(), "udp_payload_bytes": 1,
+			"tcp_content_ports": []int{80, 443}, "tcp_content_max_bytes": tcpContentLimit,
 		},
 		"collector_health": health,
 		"errors":           configErrors,
@@ -571,6 +573,9 @@ func (m *MQTTClient) PublishSchedulerSnapshot(snapshot SchedulerSnapshot) {
 	if snapshot.Active != nil {
 		if snapshot.Active.Kind == ScanJobRoutine {
 			status = "scanning_hosts"
+		} else if snapshot.Active.Kind == ScanJobTCPContent {
+			status = "scanning_tcp_content"
+			target = fmt.Sprintf("%s:%d", snapshot.Active.IP, snapshot.Active.Port)
 		} else {
 			status = "scanning_ports"
 			target = snapshot.Active.IP
@@ -757,6 +762,7 @@ func (m *MQTTClient) SubscribeCommands(
 	onSetRange func(newRange string) error,
 	onScanNow func() error,
 	onScanTarget func(mac, ip string) (ScanJob, error),
+	onTCPContent func(mac, ip string, port int) (ScanJob, error),
 ) error {
 	subscriptions := map[string]func(map[string]any) (map[string]any, error){
 		"rename_scanner": func(request map[string]any) (map[string]any, error) {
@@ -783,6 +789,16 @@ func (m *MQTTClient) SubscribeCommands(
 			mac, _ := request["mac"].(string)
 			ip, _ := request["ip"].(string)
 			job, err := onScanTarget(mac, ip)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"job_id": job.ID, "queue_position": job.QueuePosition}, nil
+		},
+		"scan_tcp_content": func(request map[string]any) (map[string]any, error) {
+			mac, _ := request["mac"].(string)
+			ip, _ := request["ip"].(string)
+			port, _ := request["port"].(float64)
+			job, err := onTCPContent(mac, ip, int(port))
 			if err != nil {
 				return nil, err
 			}

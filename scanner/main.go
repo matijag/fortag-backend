@@ -216,9 +216,12 @@ func getAllScanResults(db *sql.DB, includeUDP bool) ([]ScanResult, error) {
 
 		// Get ports
 		log.Printf("DEBUG: DB query starting in getAllScanResults (SELECT ports for MAC: %s)", r.MAC)
-		pRows, err := db.Query(`SELECT port, protocol, service, state, script_data, acknowledged
-			FROM ports WHERE mac = ? AND ((protocol = 'tcp' AND state = 'open') OR (protocol = 'udp' AND ?))
-			ORDER BY port, protocol`, r.MAC, includeUDP)
+		pRows, err := db.Query(`SELECT p.port, p.protocol, p.service, p.state,
+			COALESCE(c.display_text, p.script_data), p.acknowledged
+			FROM ports p LEFT JOIN tcp_content_results c
+			ON c.mac=p.mac AND c.port=p.port AND p.protocol='tcp'
+			WHERE p.mac = ? AND ((p.protocol = 'tcp' AND p.state = 'open') OR (p.protocol = 'udp' AND ?))
+			ORDER BY p.port, p.protocol`, r.MAC, includeUDP)
 		log.Printf("DEBUG: DB query finished in getAllScanResults (SELECT ports for MAC: %s, err: %v)", r.MAC, err)
 		if err == nil {
 			for pRows.Next() {
@@ -359,6 +362,7 @@ func main() {
 	log.Printf("Home Assistant approved scanner %s instance %s", identity.UUID, instanceID)
 
 	var udpScanning atomic.Bool
+	var automaticTCPContent atomic.Bool
 	var udpResultsCurrent atomic.Bool
 	var scanEngine ScanEngine = NewNativeEngine()
 	augmentWithUDP := func(ctx context.Context, requests []PortScanRequest, primary EngineScanResult) (EngineScanResult, error) {
@@ -670,12 +674,31 @@ func main() {
 		}
 		return targetWithinRange(target, scanRange)
 	}
-	scheduler := NewScanScheduler(mqttClient.HasApproval, validateTarget, func(ctx context.Context, job ScanJob) error {
+	var scheduler *ScanScheduler
+	scheduler = NewScanScheduler(mqttClient.HasApproval, validateTarget, func(ctx context.Context, job ScanJob) error {
 		var err error
-		if job.Kind == ScanJobTargeted {
+		if job.Kind == ScanJobTCPContent {
+			err = collectTCPContent(ctx, db, job)
+			if err == nil {
+				err = publishCurrentState()
+			}
+		} else if job.Kind == ScanJobTargeted {
 			err = doTargetedScan(ctx, job)
 		} else {
 			err = doRoutineScan(ctx, job)
+			if err == nil && automaticTCPContent.Load() {
+				rows, queryErr := db.Query(`SELECT h.mac, h.ip, p.port FROM hosts h JOIN ports p ON p.mac=h.mac WHERE h.is_current=1 AND p.protocol='tcp' AND p.state='open' AND p.port IN (80,443)`)
+				if queryErr == nil {
+					for rows.Next() {
+						var mac, ip string
+						var port int
+						if rows.Scan(&mac, &ip, &port) == nil {
+							_, _ = scheduler.EnqueueTCPContent(mac, ip, port, "automatic")
+						}
+					}
+					rows.Close()
+				}
+			}
 		}
 		if err != nil {
 			log.Printf("Scan job %s (%s) finished with error: %v", job.ID, job.Kind, err)
@@ -694,7 +717,7 @@ func main() {
 			log.Printf("ERROR: Publish state after identity collection: %v", err)
 		}
 		if err := mqttClient.PublishReportedConfig(
-			collectorRevision.Load().(string), collectors.Effective(), collectors.Health(), udpScanning.Load(), nil, nil,
+			collectorRevision.Load().(string), collectors.Effective(), collectors.Health(), udpScanning.Load(), automaticTCPContent.Load(), nil, nil,
 		); err != nil {
 			log.Printf("ERROR: Publish collector configuration: %v", err)
 		}
@@ -717,11 +740,12 @@ func main() {
 		if udpScanning.Swap(config.UDPScanning) != config.UDPScanning {
 			udpResultsCurrent.Store(false)
 		}
+		automaticTCPContent.Store(config.AutomaticTCPContent)
 		collectorRevision.Store(config.Revision)
 		if err := publishCurrentState(); err != nil {
 			log.Printf("ERROR: Publish state after configuration change: %v", err)
 		}
-		return mqttClient.PublishReportedConfig(config.Revision, collectors.Effective(), collectors.Health(), udpScanning.Load(), nil, unsupported)
+		return mqttClient.PublishReportedConfig(config.Revision, collectors.Effective(), collectors.Health(), udpScanning.Load(), automaticTCPContent.Load(), nil, unsupported)
 	}); err != nil {
 		log.Fatalf("Subscribe to desired scanner configuration: %v", err)
 	}
@@ -808,8 +832,11 @@ func main() {
 	onScanTarget := func(mac, ip string) (ScanJob, error) {
 		return scheduler.EnqueueTarget(mac, ip, "user")
 	}
+	onTCPContent := func(mac, ip string, port int) (ScanJob, error) {
+		return scheduler.EnqueueTCPContent(mac, ip, port, "user")
+	}
 
-	if err := mqttClient.SubscribeCommands(onRename, onRenameScanner, onAck, onSetRange, onScanNow, onScanTarget); err != nil {
+	if err := mqttClient.SubscribeCommands(onRename, onRenameScanner, onAck, onSetRange, onScanNow, onScanTarget, onTCPContent); err != nil {
 		log.Fatalf("Subscribe to scanner commands: %v", err)
 	}
 

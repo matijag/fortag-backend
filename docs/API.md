@@ -210,6 +210,8 @@ fortag/scanners/{scanner_uuid}/command/rename
 fortag/scanners/{scanner_uuid}/command/acknowledge
 fortag/scanners/{scanner_uuid}/command/set_range
 fortag/scanners/{scanner_uuid}/command/scan_now
+fortag/scanners/{scanner_uuid}/command/scan_target
+fortag/scanners/{scanner_uuid}/command/scan_tcp_content
 fortag/scanners/{scanner_uuid}/command/result
 ```
 
@@ -278,9 +280,9 @@ integration approves only registrations advertising `api_version: 3`,
 mixed. Registration also advertises a bounded `capabilities` array; consumers
 must ignore unknown capability names.
 
-Frontend `1.2.0b3` additionally requires the `home_assistant_registry` and
-`udp_state_scan` capabilities and therefore pairs with backend `1.2.0-rc.4` or
-newer.
+Frontend `1.2.0b4` additionally requires the `home_assistant_registry`,
+`udp_state_scan`, and `tcp_content_scan` capabilities and therefore pairs with
+backend `1.2.0-rc.6` or newer.
 
 The retained state payload adds a selected identity and at most 16 active
 observations per host:
@@ -325,6 +327,7 @@ Home Assistant publishes the complete retained desired configuration to
   "collectors": {"mdns": true, "ssdp": true},
   "automatic_targeted_scans": {"dhcp": false, "ipv6_ndp": false},
   "udp_scanning": false,
+  "automatic_tcp_content": false,
   "updated_at": "2026-11-13T12:00:00Z"
 }
 ```
@@ -340,12 +343,14 @@ configuration. It publishes retained reported configuration at QoS 1:
   "scanner_uuid": "8dff77be-651f-49d0-90dd-f9dc1ed7db59",
   "instance_id": "a36c69e4-3432-4c97-b1b4-7085e9d989df",
   "revision": "4c45ca55-d61d-43e6-83c8-492bfebab2b4",
-  "effective": {"collectors":{"mdns":true,"ssdp":true},"udp_scanning":false},
+  "effective": {"collectors":{"mdns":true,"ssdp":true},"udp_scanning":false,"automatic_tcp_content":false},
   "limits": {
     "udp_ports": [53,67,68,69,123,137,138,161,162,500,514,520,1900,4500,5353],
     "udp_rate_per_second": 100,
     "udp_timeout_ms": 750,
-    "udp_payload_bytes": 1
+    "udp_payload_bytes": 1,
+    "tcp_content_ports": [80,443],
+    "tcp_content_max_bytes": 4096
   },
   "collector_health": {
     "mdns": {"status":"running","updated_at":"2026-11-13T12:00:00Z"},
@@ -366,6 +371,16 @@ send one neutral zero byte to the fixed reported port policy. A reply confirms
 `open_or_filtered`. Fortag sends no protocol-specific UDP payload, performs no
 service identification, and requires no Nmap knowledge or database. Progress
 uses `scanning_udp` while this bounded phase is active.
+
+TCP content collection is independently disabled by default for automatic use.
+The scanner accepts `scan_tcp_content` only for TCP/80 (HTTP) or TCP/443
+(HTTPS) already recorded open on the supplied host MAC and current IPv4
+address. It follows no redirects, sends no credentials, has a five-second
+deadline, reads at most 4096 response bytes, and persists at most 1024
+sanitized display bytes. The command payload contains `command_id`, `mac`,
+`ip`, and `port`; its enqueue result uses the same bounded `details.job_id` and
+`details.queue_position` fields as `scan_target`. Progress uses
+`scanning_tcp_content`; the active job includes its `port`.
 
 Home Assistant publishes convergent device-registry knowledge to
 `fortag/scanners/{scanner_uuid}/desired/identity` at QoS 1 with retain enabled:
@@ -409,6 +424,10 @@ one IPv4 target inside the configured range, and source `user`; its terminal
 command result reports enqueue success with bounded `details.job_id` and
 `details.queue_position`. DHCP and NDP enqueue internally and never impersonate
 a user command.
+
+The Home Assistant WebSocket command `fortag_scanner/scan_tcp_content` accepts
+`mac`, `ip`, and integer `port`, forwards a correlated MQTT command, and
+returns its enqueue details. Only currently open allowlisted ports are valid.
 
 #### Home Assistant approval lease
 
