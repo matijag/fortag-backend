@@ -203,33 +203,36 @@ func (e *NativeEngine) ScanBatch(ctx context.Context, requests []PortScanRequest
 	if err != nil {
 		return EngineScanResult{}, e.engineError(EngineErrorValidation, "scan", "batch", err)
 	}
-	effectiveRate := min(rate, e.perHostRate(rate)*len(requests))
-	lowPorts := min(len(ports), 1024)
-	probeBudget := len(ports)*len(requests) + lowPorts*len(requests)*(retries-1)
-	watchdog := time.Duration(probeBudget/effectiveRate+60)*time.Second + 2*timeout
-	ctx, cancel := context.WithTimeout(ctx, watchdog)
-	defer cancel()
-
 	mode := e.Mode
 	if mode == "" {
 		mode = NativeSYNScan
 	}
 	openByTarget := make(map[string][]int, len(requests))
 	if mode == NativeSYNScan {
-		openByTarget, err = e.scanSYNBatch(ctx, requests, ports, rate, e.perHostRate(rate), timeout, retries)
+		groups, groupErr := groupSYNRequestsBySource(requests, routeSourceIPv4)
+		if groupErr != nil {
+			return EngineScanResult{}, e.engineError(EngineErrorExecution, "scan", "batch", groupErr)
+		}
+		scanCtx, cancel := context.WithTimeout(ctx, nativeScanWatchdog(ports, retries, rate, e.perHostRate(rate), timeout, synGroupSizes(groups)))
+		openByTarget, err = e.scanSYNGroups(scanCtx, groups, ports, rate, e.perHostRate(rate), timeout, retries)
+		cancel()
 		if err != nil && rawSocketUnavailable(err) {
 			log.Printf("Native SYN scan unavailable (%v); falling back to TCP CONNECT", err)
+			connectCtx, connectCancel := context.WithTimeout(ctx, nativeScanWatchdog(ports, retries, rate, e.perHostRate(rate), timeout, singletonGroupSizes(len(requests))))
+			defer connectCancel()
 			openByTarget = make(map[string][]int, len(requests))
 			for _, request := range requests {
-				openByTarget[request.Target], err = e.scanConnect(ctx, request.Target, ports, workers, min(rate, e.perHostRate(rate)), timeout, retries, request.Progress)
+				openByTarget[request.Target], err = e.scanConnect(connectCtx, request.Target, ports, workers, min(rate, e.perHostRate(rate)), timeout, retries, request.Progress)
 				if err != nil {
 					break
 				}
 			}
 		}
 	} else if mode == NativeConnectScan {
+		connectCtx, cancel := context.WithTimeout(ctx, nativeScanWatchdog(ports, retries, rate, e.perHostRate(rate), timeout, singletonGroupSizes(len(requests))))
+		defer cancel()
 		for _, request := range requests {
-			openByTarget[request.Target], err = e.scanConnect(ctx, request.Target, ports, workers, min(rate, e.perHostRate(rate)), timeout, retries, request.Progress)
+			openByTarget[request.Target], err = e.scanConnect(connectCtx, request.Target, ports, workers, min(rate, e.perHostRate(rate)), timeout, retries, request.Progress)
 			if err != nil {
 				break
 			}
@@ -256,6 +259,34 @@ func (e *NativeEngine) ScanBatch(ctx context.Context, requests []PortScanRequest
 		result.Hosts = append(result.Hosts, host)
 	}
 	return result, nil
+}
+
+func nativeScanWatchdog(ports []int, retries, rate, perHostRate int, timeout time.Duration, groupSizes []int) time.Duration {
+	lowPorts := min(len(ports), 1024)
+	probesPerHost := len(ports) + lowPorts*(retries-1)
+	seconds := 60
+	for _, size := range groupSizes {
+		effectiveRate := min(rate, perHostRate*size)
+		probeBudget := probesPerHost * size
+		seconds += (probeBudget + effectiveRate - 1) / effectiveRate
+	}
+	return time.Duration(seconds)*time.Second + time.Duration(retries*len(groupSizes))*timeout
+}
+
+func synGroupSizes(groups map[string][]PortScanRequest) []int {
+	sizes := make([]int, 0, len(groups))
+	for _, group := range groups {
+		sizes = append(sizes, len(group))
+	}
+	return sizes
+}
+
+func singletonGroupSizes(count int) []int {
+	sizes := make([]int, count)
+	for index := range sizes {
+		sizes[index] = 1
+	}
+	return sizes
 }
 
 func (e *NativeEngine) scanConnect(ctx context.Context, target string, ports []int, workers, rate int, timeout time.Duration, retries int, progress func(EngineProgress)) ([]int, error) {

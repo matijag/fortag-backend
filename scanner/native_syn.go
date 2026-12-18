@@ -25,21 +25,40 @@ type synProbe struct {
 	port   int
 }
 
-func (e *NativeEngine) scanSYNBatch(ctx context.Context, requests []PortScanRequest, ports []int, rate, perHostRate int, timeout time.Duration, retries int) (map[string][]int, error) {
-	targetIPs := make(map[string]net.IP, len(requests))
-	var sourceIP net.IP
-	for _, request := range requests {
-		targetIP := net.ParseIP(request.Target).To4()
-		routeIP, err := routeSourceIPv4(targetIP)
+func (e *NativeEngine) scanSYNGroups(ctx context.Context, groups map[string][]PortScanRequest, ports []int, rate, perHostRate int, timeout time.Duration, retries int) (map[string][]int, error) {
+	requestCount := 0
+	for _, group := range groups {
+		requestCount += len(group)
+	}
+	open := make(map[string][]int, requestCount)
+	for source, group := range groups {
+		groupOpen, err := e.scanSYNSourceBatch(ctx, group, net.ParseIP(source).To4(), ports, rate, perHostRate, timeout, retries)
 		if err != nil {
 			return nil, err
 		}
-		if sourceIP == nil {
-			sourceIP = routeIP
-		} else if !sourceIP.Equal(routeIP) {
-			return nil, errors.New("batch targets use different source interfaces")
+		for target, targetPorts := range groupOpen {
+			open[target] = targetPorts
 		}
-		targetIPs[request.Target] = targetIP
+	}
+	return open, nil
+}
+
+func groupSYNRequestsBySource(requests []PortScanRequest, route func(net.IP) (net.IP, error)) (map[string][]PortScanRequest, error) {
+	groups := make(map[string][]PortScanRequest)
+	for _, request := range requests {
+		sourceIP, err := route(net.ParseIP(request.Target).To4())
+		if err != nil {
+			return nil, err
+		}
+		groups[sourceIP.String()] = append(groups[sourceIP.String()], request)
+	}
+	return groups, nil
+}
+
+func (e *NativeEngine) scanSYNSourceBatch(ctx context.Context, requests []PortScanRequest, sourceIP net.IP, ports []int, rate, perHostRate int, timeout time.Duration, retries int) (map[string][]int, error) {
+	targetIPs := make(map[string]net.IP, len(requests))
+	for _, request := range requests {
+		targetIPs[request.Target] = net.ParseIP(request.Target).To4()
 	}
 	conn, err := net.ListenIP("ip4:tcp", &net.IPAddr{IP: sourceIP})
 	if err != nil {

@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"net"
 	"testing"
+	"time"
 )
 
 func TestTCPSYNPacketChecksumAndResponseParsing(t *testing.T) {
@@ -67,5 +68,34 @@ func TestSYNPreviouslyObservedPortsAreProbedFirst(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("priority probe %d = %#v, want %#v", i, got[i], want[i])
 		}
+	}
+}
+
+func TestSYNRequestsAreGroupedBySourceAddress(t *testing.T) {
+	requests := []PortScanRequest{
+		{Target: "192.168.200.10"},
+		{Target: "192.168.201.10"},
+		{Target: "192.168.202.10"},
+	}
+	groups, err := groupSYNRequestsBySource(requests, func(target net.IP) (net.IP, error) {
+		if target[2] < 202 {
+			return net.ParseIP("192.168.200.1").To4(), nil
+		}
+		return net.ParseIP("192.168.202.1").To4(), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(groups) != 2 || len(groups["192.168.200.1"]) != 2 || len(groups["192.168.202.1"]) != 1 {
+		t.Fatalf("source groups = %#v", groups)
+	}
+}
+
+func TestNativeWatchdogAccountsForSerialSourceGroups(t *testing.T) {
+	ports := make([]int, 1000)
+	combined := nativeScanWatchdog(ports, 1, 500, 100, 0, []int{2})
+	serial := nativeScanWatchdog(ports, 1, 500, 100, 0, []int{1, 1})
+	if serial != combined+10*time.Second {
+		t.Fatalf("combined watchdog = %s, serial watchdog = %s", combined, serial)
 	}
 }
