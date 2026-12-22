@@ -544,6 +544,7 @@ func (m *MQTTClient) PublishReportedConfig(revision string, effective map[string
 			"udp_ports": defaultUDPPorts, "udp_rate_per_second": nativeUDPRate,
 			"udp_timeout_ms": nativeUDPTimeout.Milliseconds(), "udp_payload_bytes": 1,
 			"tcp_content_ports": []int{80, 443}, "tcp_content_max_bytes": tcpContentLimit,
+			"tcp_content_display_bytes": tcpDisplayLimit,
 		},
 		"collector_health": health,
 		"errors":           configErrors,

@@ -350,7 +350,8 @@ configuration. It publishes retained reported configuration at QoS 1:
     "udp_timeout_ms": 750,
     "udp_payload_bytes": 1,
     "tcp_content_ports": [80,443],
-    "tcp_content_max_bytes": 4096
+    "tcp_content_max_bytes": 4096,
+    "tcp_content_display_bytes": 13312
   },
   "collector_health": {
     "mdns": {"status":"running","updated_at":"2026-11-13T12:00:00Z"},
@@ -376,8 +377,16 @@ TCP content collection is independently disabled by default for automatic use.
 The scanner accepts `scan_tcp_content` only for TCP/80 (HTTP) or TCP/443
 (HTTPS) already recorded open on the supplied host MAC and current IPv4
 address. It follows no redirects, sends no credentials, has a five-second
-deadline, reads at most 4096 response bytes, and persists at most 1024
-sanitized display bytes. The command payload contains `command_id`, `mac`,
+deadline, reads and displays at most 4096 response bytes, and persists at most
+13312 sanitized display bytes. For HTTPS, up to 8192 of those bytes are reserved
+for bounded certificate metadata, so SAN values cannot displace the issuer or
+validity fields. HTTP status and Content-Type values are sanitized and bounded
+before assembly, so response headers cannot displace certificate metadata. The
+result includes bounded DNS and IP
+SANs, legacy Common Name, issuer, and validity dates from the certificate
+returned by the default IP-based TLS handshake. These are certificate claims,
+not an exhaustive list of virtual hosts accepted by the service. The command
+payload contains `command_id`, `mac`,
 `ip`, and `port`; its enqueue result uses the same bounded `details.job_id` and
 `details.queue_position` fields as `scan_target`. Progress uses
 `scanning_tcp_content`; the active job includes its `port`.

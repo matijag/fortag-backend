@@ -154,17 +154,32 @@ func getKnownOpenPorts(db *sql.DB, mac string) ([]int, error) {
 
 func columnExists(tx *sql.Tx, table string, column string) (bool, error) {
 	var exists int
-	query := fmt.Sprintf(
-		"SELECT count(*) FROM pragma_table_info('%s') WHERE name = ?",
+	if err := tx.QueryRow(
+		"SELECT count(*) FROM pragma_table_info(?) WHERE name = ?",
 		table,
-	)
-	if err := tx.QueryRow(query, column).Scan(&exists); err != nil {
+		column,
+	).Scan(&exists); err != nil {
 		return false, fmt.Errorf("inspect %s.%s: %w", table, column, err)
 	}
 	return exists > 0, nil
 }
 
-func addColumnIfMissing(tx *sql.Tx, table string, column string, definition string) (bool, error) {
+var migrationColumnSQL = map[string]string{
+	"hosts.fingerprint":   "ALTER TABLE hosts ADD COLUMN fingerprint TEXT",
+	"hosts.os_info":       "ALTER TABLE hosts ADD COLUMN os_info TEXT",
+	"ports.script_data":   "ALTER TABLE ports ADD COLUMN script_data TEXT",
+	"hosts.acknowledged":  "ALTER TABLE hosts ADD COLUMN acknowledged BOOLEAN DEFAULT FALSE",
+	"ports.acknowledged":  "ALTER TABLE ports ADD COLUMN acknowledged BOOLEAN DEFAULT FALSE",
+	"hosts.is_randomized": "ALTER TABLE hosts ADD COLUMN is_randomized BOOLEAN DEFAULT FALSE",
+	"hosts.is_current":    "ALTER TABLE hosts ADD COLUMN is_current BOOLEAN DEFAULT FALSE",
+	"hosts.created_at":    "ALTER TABLE hosts ADD COLUMN created_at DATETIME",
+}
+
+func addColumnIfMissing(tx *sql.Tx, table string, column string) (bool, error) {
+	statement, allowed := migrationColumnSQL[table+"."+column]
+	if !allowed {
+		return false, fmt.Errorf("unsupported migration column %s.%s", table, column)
+	}
 	exists, err := columnExists(tx, table, column)
 	if err != nil {
 		return false, err
@@ -172,7 +187,7 @@ func addColumnIfMissing(tx *sql.Tx, table string, column string, definition stri
 	if exists {
 		return false, nil
 	}
-	if _, err := tx.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, definition)); err != nil {
+	if _, err := tx.Exec(statement); err != nil {
 		return false, fmt.Errorf("add %s.%s: %w", table, column, err)
 	}
 	return true, nil
@@ -185,26 +200,22 @@ func migrateToVersion1(tx *sql.Tx) error {
 		return fmt.Errorf("initialize schema: %w", err)
 	}
 
-	columns := []struct {
-		table      string
-		name       string
-		definition string
-	}{
-		{"hosts", "fingerprint", "TEXT"},
-		{"hosts", "os_info", "TEXT"},
-		{"ports", "script_data", "TEXT"},
-		{"hosts", "acknowledged", "BOOLEAN DEFAULT FALSE"},
-		{"ports", "acknowledged", "BOOLEAN DEFAULT FALSE"},
-		{"hosts", "is_randomized", "BOOLEAN DEFAULT FALSE"},
-		{"hosts", "is_current", "BOOLEAN DEFAULT FALSE"},
+	columns := [][2]string{
+		{"hosts", "fingerprint"},
+		{"hosts", "os_info"},
+		{"ports", "script_data"},
+		{"hosts", "acknowledged"},
+		{"ports", "acknowledged"},
+		{"hosts", "is_randomized"},
+		{"hosts", "is_current"},
 	}
 	for _, column := range columns {
-		if _, err := addColumnIfMissing(tx, column.table, column.name, column.definition); err != nil {
+		if _, err := addColumnIfMissing(tx, column[0], column[1]); err != nil {
 			return err
 		}
 	}
 
-	if _, err := addColumnIfMissing(tx, "hosts", "created_at", "DATETIME"); err != nil {
+	if _, err := addColumnIfMissing(tx, "hosts", "created_at"); err != nil {
 		return err
 	}
 	if _, err := tx.Exec("UPDATE hosts SET created_at = last_seen WHERE created_at IS NULL"); err != nil {

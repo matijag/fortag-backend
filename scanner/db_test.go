@@ -75,6 +75,33 @@ CREATE TABLE ports (
 );
 `
 
+func TestAddColumnIfMissingRejectsUnsupportedIdentifier(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(legacySchema); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+
+	if _, err := addColumnIfMissing(tx, "hosts", "injected TEXT; DROP TABLE hosts; --"); err == nil || !strings.Contains(err.Error(), "unsupported migration column") {
+		t.Fatalf("unsupported migration identifier error = %v", err)
+	}
+	var count int
+	if err := tx.QueryRow("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'hosts'").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatal("hosts table was removed")
+	}
+}
+
 func TestGetKnownOpenPortsReturnsOnlyOpenTCP(t *testing.T) {
 	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
