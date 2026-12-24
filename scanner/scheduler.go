@@ -13,9 +13,10 @@ import (
 )
 
 const (
-	maxTargetedScanQueue = 64
-	targetedJobLifetime  = 10 * time.Minute
-	targetedJobCooldown  = 5 * time.Minute
+	maxTargetedScanQueue  = 64
+	targetedJobLifetime   = 10 * time.Minute
+	targetedJobCooldown   = 5 * time.Minute
+	tcpContentJobCooldown = 5 * time.Minute
 )
 
 var (
@@ -23,6 +24,7 @@ var (
 	ErrRoutineQueued    = errors.New("routine scan is already active or queued")
 	ErrTargetQueued     = errors.New("targeted scan is already active or queued")
 	ErrTargetCooldown   = errors.New("targeted scan completed too recently")
+	ErrContentCooldown  = errors.New("content inspection completed too recently")
 	ErrTargetQueueFull  = errors.New("targeted scan queue is full")
 	ErrApprovalRequired = errors.New("MQTT connection or Home Assistant approval is unavailable")
 )
@@ -59,6 +61,7 @@ type ScanScheduler struct {
 	queue          []ScanJob
 	active         *ScanJob
 	recentTargets  map[string]time.Time
+	recentContent  map[string]time.Time
 	wake           chan struct{}
 	done           chan struct{}
 	ctx            context.Context
@@ -90,6 +93,7 @@ func NewScanScheduler(
 	ctx, cancel := context.WithCancel(context.Background())
 	return &ScanScheduler{
 		recentTargets:  make(map[string]time.Time),
+		recentContent:  make(map[string]time.Time),
 		wake:           make(chan struct{}, 1),
 		done:           make(chan struct{}),
 		ctx:            ctx,
@@ -234,6 +238,10 @@ func (s *ScanScheduler) EnqueueTCPContent(mac, ip string, port int, source strin
 		return ScanJob{}, ErrSchedulerStopped
 	}
 	s.purgeLocked(now)
+	if completedAt, ok := s.recentContent[key]; ok && now.Sub(completedAt) < tcpContentJobCooldown {
+		s.mu.Unlock()
+		return ScanJob{}, ErrContentCooldown
+	}
 	if s.active != nil && s.active.Kind == ScanJobTCPContent && fmt.Sprintf("%s:%d", targetJobKey(s.active.MAC, s.active.IP), s.active.Port) == key {
 		s.mu.Unlock()
 		return ScanJob{}, ErrTargetQueued
@@ -313,6 +321,9 @@ func (s *ScanScheduler) finish(job ScanJob) {
 	s.mu.Lock()
 	if job.Kind == ScanJobTargeted {
 		s.recentTargets[targetJobKey(job.MAC, job.IP)] = s.now().UTC()
+	} else if job.Kind == ScanJobTCPContent {
+		key := fmt.Sprintf("%s:%d", targetJobKey(job.MAC, job.IP), job.Port)
+		s.recentContent[key] = s.now().UTC()
 	}
 	s.active = nil
 	snapshot, observer := s.snapshotLocked(), s.observer
@@ -345,6 +356,11 @@ func (s *ScanScheduler) purgeLocked(now time.Time) {
 	for key, completedAt := range s.recentTargets {
 		if now.Sub(completedAt) >= targetedJobCooldown {
 			delete(s.recentTargets, key)
+		}
+	}
+	for key, completedAt := range s.recentContent {
+		if now.Sub(completedAt) >= tcpContentJobCooldown {
+			delete(s.recentContent, key)
 		}
 	}
 }

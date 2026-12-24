@@ -30,6 +30,8 @@ var identitySources = map[string]bool{
 var identityKinds = map[string]bool{
 	"hostname": true, "friendly_name": true, "manufacturer": true,
 	"model": true, "device_type": true, "service": true, "address": true,
+	"certificate_dns_name": true, "certificate_ip_address": true,
+	"certificate_common_name": true, "certificate_issuer": true,
 }
 
 var transientIdentityTTL = map[string]time.Duration{
@@ -45,6 +47,7 @@ type IdentityObservation struct {
 	MAC             string
 	Source          string
 	Kind            string
+	Scope           string
 	Value           string
 	Confidence      int
 	Stability       string
@@ -121,6 +124,15 @@ func validateIdentityObservation(observation *IdentityObservation) error {
 	if len(observation.EvidenceJSON) > maxIdentityEvidenceBytes {
 		return errors.New("identity evidence exceeds 2048 bytes")
 	}
+	observation.Scope = strings.TrimSpace(observation.Scope)
+	if len(observation.Scope) > 128 {
+		return errors.New("identity scope exceeds 128 bytes")
+	}
+	for _, r := range observation.Scope {
+		if unicode.IsControl(r) {
+			return errors.New("identity scope contains control characters")
+		}
+	}
 	if observation.EvidenceJSON != "" && !json.Valid([]byte(observation.EvidenceJSON)) {
 		return errors.New("identity evidence is not valid JSON")
 	}
@@ -156,11 +168,11 @@ func upsertIdentityObservation(db *sql.DB, observation IdentityObservation, now 
 	}
 	defer tx.Rollback()
 	result, err := tx.Exec(`INSERT INTO identity_observations (
-		mac, source, kind, normalized_value, display_value, confidence, stability,
+		mac, source, kind, scope, normalized_value, display_value, confidence, stability,
 		evidence_json, observed_address, collection_run, first_seen, last_seen,
 		expires_at, active
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-	ON CONFLICT(mac, source, kind, normalized_value) DO UPDATE SET
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+	ON CONFLICT(mac, source, kind, normalized_value, scope) DO UPDATE SET
 		display_value = excluded.display_value,
 		confidence = excluded.confidence,
 		stability = excluded.stability,
@@ -169,7 +181,7 @@ func upsertIdentityObservation(db *sql.DB, observation IdentityObservation, now 
 		collection_run = excluded.collection_run,
 		last_seen = excluded.last_seen,
 		expires_at = excluded.expires_at,
-		active = 1`, observation.MAC, observation.Source, observation.Kind,
+		active = 1`, observation.MAC, observation.Source, observation.Kind, observation.Scope,
 		observation.NormalizedValue, observation.DisplayValue, observation.Confidence,
 		observation.Stability, nullableString(observation.EvidenceJSON),
 		nullableString(observation.ObservedAddress), nullableString(observation.CollectionRun),
@@ -249,7 +261,7 @@ func promotePendingIdentityObservations(tx *sql.Tx, mac, address string, now tim
 		'transient', evidence_json, observed_address, collection_run, first_seen,
 		last_seen, expires_at, 1 FROM pending_identity_observations
 	WHERE observed_address = ? AND expires_at > ?
-	ON CONFLICT(mac, source, kind, normalized_value) DO UPDATE SET
+	ON CONFLICT(mac, source, kind, normalized_value, scope) DO UPDATE SET
 		display_value = excluded.display_value, confidence = excluded.confidence,
 		evidence_json = excluded.evidence_json, observed_address = excluded.observed_address,
 		collection_run = excluded.collection_run, last_seen = excluded.last_seen,

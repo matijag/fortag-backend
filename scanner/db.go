@@ -55,7 +55,7 @@ CREATE TABLE IF NOT EXISTS config (
 );
 `
 
-const currentSchemaVersion = 5
+const currentSchemaVersion = 6
 
 const tcpContentResultSchema = `
 CREATE TABLE tcp_content_results (
@@ -86,6 +86,7 @@ CREATE TABLE identity_observations (
     mac TEXT NOT NULL,
     source TEXT NOT NULL,
     kind TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT '',
     normalized_value TEXT NOT NULL,
     display_value TEXT NOT NULL,
     confidence INTEGER NOT NULL CHECK (confidence BETWEEN 0 AND 100),
@@ -98,7 +99,7 @@ CREATE TABLE identity_observations (
     expires_at DATETIME,
     active BOOLEAN NOT NULL DEFAULT TRUE,
     FOREIGN KEY (mac) REFERENCES hosts(mac) ON DELETE CASCADE,
-    UNIQUE(mac, source, kind, normalized_value)
+    UNIQUE(mac, source, kind, normalized_value, scope)
 );
 CREATE INDEX identity_observations_active_host
     ON identity_observations(mac, active, expires_at, kind, source);`
@@ -309,6 +310,51 @@ func migrateToVersion5(tx *sql.Tx) error {
 	return nil
 }
 
+func migrateToVersion6(tx *sql.Tx) error {
+	hasScope, err := columnExists(tx, "identity_observations", "scope")
+	if err != nil {
+		return err
+	}
+	if hasScope {
+		return nil
+	}
+	if _, err := tx.Exec(`CREATE TABLE identity_observations_v6 (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		mac TEXT NOT NULL,
+		source TEXT NOT NULL,
+		kind TEXT NOT NULL,
+		scope TEXT NOT NULL DEFAULT '',
+		normalized_value TEXT NOT NULL,
+		display_value TEXT NOT NULL,
+		confidence INTEGER NOT NULL CHECK (confidence BETWEEN 0 AND 100),
+		stability TEXT NOT NULL CHECK (stability IN ('stable', 'transient')),
+		evidence_json TEXT,
+		observed_address TEXT,
+		collection_run TEXT,
+		first_seen DATETIME NOT NULL,
+		last_seen DATETIME NOT NULL,
+		expires_at DATETIME,
+		active BOOLEAN NOT NULL DEFAULT TRUE,
+		FOREIGN KEY (mac) REFERENCES hosts(mac) ON DELETE CASCADE,
+		UNIQUE(mac, source, kind, normalized_value, scope)
+	);
+	INSERT INTO identity_observations_v6 (
+		id, mac, source, kind, scope, normalized_value, display_value,
+		confidence, stability, evidence_json, observed_address, collection_run,
+		first_seen, last_seen, expires_at, active
+	) SELECT id, mac, source, kind, '', normalized_value, display_value,
+		confidence, stability, evidence_json, observed_address, collection_run,
+		first_seen, last_seen, expires_at, active
+		FROM identity_observations;
+	DROP TABLE identity_observations;
+	ALTER TABLE identity_observations_v6 RENAME TO identity_observations;
+	CREATE INDEX identity_observations_active_host
+		ON identity_observations(mac, active, expires_at, kind, source);`); err != nil {
+		return fmt.Errorf("add endpoint scope to identity observations: %w", err)
+	}
+	return nil
+}
+
 func getScannerIdentity(db *sql.DB) (ScannerIdentity, error) {
 	var identity ScannerIdentity
 	err := db.QueryRow(`SELECT scanner_uuid, scanner_name, previous_uuid,
@@ -445,6 +491,17 @@ func migrateSchema(db *sql.DB) error {
 		}
 		if _, err := tx.Exec("PRAGMA user_version = 5"); err != nil {
 			return fmt.Errorf("record schema version 5: %w", err)
+		}
+		version = 5
+	}
+
+	if version < 6 {
+		log.Println("Migrating database schema from version 5 to 6")
+		if err := migrateToVersion6(tx); err != nil {
+			return fmt.Errorf("migrate schema from version 5 to 6: %w", err)
+		}
+		if _, err := tx.Exec("PRAGMA user_version = 6"); err != nil {
+			return fmt.Errorf("record schema version 6: %w", err)
 		}
 	}
 

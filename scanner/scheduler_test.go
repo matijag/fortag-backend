@@ -89,6 +89,42 @@ func TestSchedulerCoalescesAndCoolsDownTargets(t *testing.T) {
 	}
 }
 
+func TestSchedulerCoalescesAndCoolsDownContentInspections(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	scheduler := NewScanScheduler(
+		func() bool { return true }, func(string) error { return nil },
+		func(ctx context.Context, _ ScanJob) error {
+			close(started)
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return nil
+		},
+	)
+	scheduler.now = func() time.Time { return now }
+	scheduler.Start()
+	defer scheduler.Stop()
+	if _, err := scheduler.EnqueueTCPContent("00:11:22:33:44:55", "192.168.1.5", 443, "user"); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	if _, err := scheduler.EnqueueTCPContent("00:11:22:33:44:55", "192.168.1.5", 443, "automatic"); !errors.Is(err, ErrTargetQueued) {
+		t.Fatalf("duplicate active content error = %v", err)
+	}
+	close(release)
+	waitForScheduler(t, scheduler)
+	if _, err := scheduler.EnqueueTCPContent("00:11:22:33:44:55", "192.168.1.5", 443, "user"); !errors.Is(err, ErrContentCooldown) {
+		t.Fatalf("content cooldown error = %v", err)
+	}
+	now = now.Add(tcpContentJobCooldown)
+	if _, err := scheduler.EnqueueTCPContent("00:11:22:33:44:55", "192.168.1.5", 443, "user"); err != nil {
+		t.Fatalf("content inspection was not accepted after cooldown: %v", err)
+	}
+}
+
 func TestSchedulerDropsExpiredOrUnapprovedQueuedJobs(t *testing.T) {
 	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	approved := true

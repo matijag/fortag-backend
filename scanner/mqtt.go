@@ -173,7 +173,7 @@ func (m *MQTTClient) presencePayload(status string) string {
 		"api_version":     mqttAPIVersion,
 		"config_schema":   configSchemaVersion,
 		"progress_schema": progressSchemaVersion,
-		"capabilities":    []string{"identity_observations", "home_assistant_registry", "mdns", "ssdp", "targeted_scans", "scheduler_progress", "udp_state_scan", "tcp_content_scan"},
+		"capabilities":    []string{"identity_observations", "home_assistant_registry", "mdns", "ssdp", "targeted_scans", "scheduler_progress", "udp_state_scan", "tcp_content_scan", "service_enrichment"},
 	})
 	return string(payload)
 }
@@ -263,7 +263,7 @@ func (m *MQTTClient) publishRegistration() error {
 		"scan_range":      scanRange,
 		"config_schema":   configSchemaVersion,
 		"progress_schema": progressSchemaVersion,
-		"capabilities":    []string{"identity_observations", "home_assistant_registry", "mdns", "ssdp", "targeted_scans", "scheduler_progress", "udp_state_scan", "tcp_content_scan"},
+		"capabilities":    []string{"identity_observations", "home_assistant_registry", "mdns", "ssdp", "targeted_scans", "scheduler_progress", "udp_state_scan", "tcp_content_scan", "service_enrichment"},
 	}
 	if err := m.publish(fmt.Sprintf("fortag/discovery/%s/info", m.scannerUUID), 1, true, info); err != nil {
 		return err
@@ -544,7 +544,8 @@ func (m *MQTTClient) PublishReportedConfig(revision string, effective map[string
 			"udp_ports": defaultUDPPorts, "udp_rate_per_second": nativeUDPRate,
 			"udp_timeout_ms": nativeUDPTimeout.Milliseconds(), "udp_payload_bytes": 1,
 			"tcp_content_ports": []int{80, 443}, "tcp_content_max_bytes": tcpContentLimit,
-			"tcp_content_display_bytes": tcpDisplayLimit,
+			"tcp_content_display_bytes":    tcpDisplayLimit,
+			"tcp_content_cooldown_seconds": int(tcpContentJobCooldown.Seconds()),
 		},
 		"collector_health": health,
 		"errors":           configErrors,

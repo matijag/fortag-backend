@@ -30,6 +30,44 @@ func TestSafeScanFailureDoesNotExposeRawError(t *testing.T) {
 	}
 }
 
+func TestSafeTCPContentFailureCategorizesWithoutExposingRawError(t *testing.T) {
+	timeout := safeTCPContentFailure(context.DeadlineExceeded)
+	if timeout.code != "tcp_content_timeout" {
+		t.Fatalf("timeout report = %#v", timeout)
+	}
+	enrichment := safeTCPContentFailure(errors.New("content was saved but structured service observations failed: secret database path"))
+	if enrichment.code != "service_enrichment_failed" || strings.Contains(enrichment.detail, "secret") {
+		t.Fatalf("enrichment report = %#v", enrichment)
+	}
+}
+
+func TestEnqueueAutomaticTCPContentQueuesEligiblePortsAndCoalescesDuplicates(t *testing.T) {
+	db, err := initDB(filepath.Join(t.TempDir(), "automatic-content.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mac := "00:11:22:33:44:55"
+	if _, err := db.Exec("INSERT INTO hosts (mac, ip, is_current) VALUES (?, ?, 1)", mac, "192.168.1.5"); err != nil {
+		t.Fatal(err)
+	}
+	for _, port := range []int{80, 443, 22} {
+		if _, err := db.Exec("INSERT INTO ports (mac, port, protocol, state) VALUES (?, ?, 'tcp', 'open')", mac, port); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scheduler := NewScanScheduler(func() bool { return true }, func(string) error { return nil }, func(context.Context, ScanJob) error { return nil })
+	defer scheduler.Stop()
+	queued, err := enqueueAutomaticTCPContent(db, scheduler)
+	if err != nil || queued != 2 {
+		t.Fatalf("automatic queue count = %d, err=%v", queued, err)
+	}
+	queued, err = enqueueAutomaticTCPContent(db, scheduler)
+	if err != nil || queued != 0 {
+		t.Fatalf("duplicate automatic queue count = %d, err=%v", queued, err)
+	}
+}
+
 func TestGetCurrentRangeFallsBackWithoutPersistingAndReadsSQLite(t *testing.T) {
 	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {

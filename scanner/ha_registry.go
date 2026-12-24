@@ -165,7 +165,7 @@ func applyHARegistrySnapshot(db *sql.DB, snapshot HARegistrySnapshot, now time.T
 				evidence_json, observed_address, collection_run, first_seen, last_seen,
 				expires_at, active
 			) VALUES (?, 'home_assistant', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-			ON CONFLICT(mac, source, kind, normalized_value) DO UPDATE SET
+			ON CONFLICT(mac, source, kind, normalized_value, scope) DO UPDATE SET
 				display_value = excluded.display_value, confidence = excluded.confidence,
 				stability = excluded.stability, evidence_json = excluded.evidence_json,
 				observed_address = excluded.observed_address,

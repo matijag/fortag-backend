@@ -436,3 +436,51 @@ func TestInitDBIsIdempotentAtCurrentSchemaVersion(t *testing.T) {
 		)
 	}
 }
+
+func TestMigrateVersion5AddsIdentityObservationScope(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(schema + `
+		CREATE TABLE identity_observations (
+			id INTEGER PRIMARY KEY AUTOINCREMENT, mac TEXT NOT NULL, source TEXT NOT NULL,
+			kind TEXT NOT NULL, normalized_value TEXT NOT NULL, display_value TEXT NOT NULL,
+			confidence INTEGER NOT NULL, stability TEXT NOT NULL, evidence_json TEXT,
+			observed_address TEXT, collection_run TEXT, first_seen DATETIME NOT NULL,
+			last_seen DATETIME NOT NULL, expires_at DATETIME, active BOOLEAN NOT NULL DEFAULT TRUE,
+			UNIQUE(mac, source, kind, normalized_value)
+		);
+		CREATE INDEX identity_observations_active_host
+			ON identity_observations(mac, active, expires_at, kind, source);
+		PRAGMA user_version = 5;`); err != nil {
+		t.Fatal(err)
+	}
+	mac := "00:11:22:33:44:55"
+	if _, err := db.Exec("INSERT INTO hosts (mac, ip) VALUES (?, '192.168.1.5')", mac); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO identity_observations
+		(mac, source, kind, normalized_value, display_value, confidence, stability, first_seen, last_seen)
+		VALUES (?, 'mdns', 'hostname', 'device.local', 'device.local', 70, 'transient', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`, mac); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateSchema(db); err != nil {
+		t.Fatal(err)
+	}
+	var scope, value string
+	if err := db.QueryRow("SELECT scope, display_value FROM identity_observations WHERE mac=?", mac).Scan(&scope, &value); err != nil {
+		t.Fatal(err)
+	}
+	if scope != "" || value != "device.local" {
+		t.Fatalf("migrated observation scope=%q value=%q", scope, value)
+	}
+	var version int
+	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != currentSchemaVersion {
+		t.Fatalf("schema version = %d, want %d", version, currentSchemaVersion)
+	}
+}

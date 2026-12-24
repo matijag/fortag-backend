@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -58,6 +59,23 @@ func safeScanFailure(operation string, err error) scanFailure {
 	}
 }
 
+func safeTCPContentFailure(err error) scanFailure {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return scanFailure{"tcp_content_timeout", "Content inspection timed out", "The endpoint did not complete the bounded inspection before its safety deadline."}
+	}
+	if errors.Is(err, context.Canceled) {
+		return scanFailure{"tcp_content_cancelled", "Content inspection was cancelled", "The scanner stopped the bounded inspection before it completed."}
+	}
+	message := err.Error()
+	if strings.Contains(message, "not a detected TCP port") || strings.Contains(message, "currently open port") || strings.Contains(message, "does not match the detected host") {
+		return scanFailure{"tcp_content_stale_target", "Content inspection target is no longer current", "The host address or open-port state changed before inspection completed."}
+	}
+	if strings.Contains(message, "structured service observations failed") {
+		return scanFailure{"service_enrichment_failed", "Service details could not be saved", "The bounded response was stored, but its structured TLS or HTTP observations could not be reconciled."}
+	}
+	return scanFailure{"tcp_content_failed", "Content inspection failed", "The endpoint refused, interrupted, or returned an invalid response to the bounded HTTP or HTTPS request."}
+}
+
 func summarizeScanFailures(failures []scanFailure) scanFailure {
 	if len(failures) == 0 {
 		return scanFailure{"scan_incomplete", "Scan completed with errors", "One or more results may be incomplete."}
@@ -70,6 +88,35 @@ func summarizeScanFailures(failures []scanFailure) scanFailure {
 		"Scan completed with multiple errors",
 		fmt.Sprintf("%d problems occurred. First problem: %s", len(failures), failures[0].detail),
 	}
+}
+
+func enqueueAutomaticTCPContent(db *sql.DB, scheduler *ScanScheduler) (int, error) {
+	rows, err := db.Query(`SELECT h.mac, h.ip, p.port FROM hosts h
+		JOIN ports p ON p.mac=h.mac
+		WHERE h.is_current=1 AND p.protocol='tcp' AND p.state='open' AND p.port IN (80,443)`)
+	if err != nil {
+		return 0, fmt.Errorf("read automatic content targets: %w", err)
+	}
+	defer rows.Close()
+	queued := 0
+	for rows.Next() {
+		var mac, ip string
+		var port int
+		if err := rows.Scan(&mac, &ip, &port); err != nil {
+			return queued, fmt.Errorf("read automatic content target: %w", err)
+		}
+		if _, err := scheduler.EnqueueTCPContent(mac, ip, port, "automatic"); err != nil {
+			if errors.Is(err, ErrTargetQueued) || errors.Is(err, ErrContentCooldown) {
+				continue
+			}
+			return queued, fmt.Errorf("queue automatic content inspection: %w", err)
+		}
+		queued++
+	}
+	if err := rows.Err(); err != nil {
+		return queued, fmt.Errorf("read automatic content targets: %w", err)
+	}
+	return queued, nil
 }
 
 func getCurrentRange(db *sql.DB, defaultRange string) (string, error) {
@@ -364,6 +411,19 @@ func main() {
 	var udpScanning atomic.Bool
 	var automaticTCPContent atomic.Bool
 	var udpResultsCurrent atomic.Bool
+	var enrichmentHealthMu sync.RWMutex
+	enrichmentHealth := collectorHealth{Status: "running", UpdatedAt: time.Now().UTC().Format(time.RFC3339)}
+	setEnrichmentHealth := func(status, message string) {
+		enrichmentHealthMu.Lock()
+		enrichmentHealth = collectorHealth{Status: status, Message: message, UpdatedAt: time.Now().UTC().Format(time.RFC3339)}
+		enrichmentHealthMu.Unlock()
+	}
+	combinedHealth := func(base map[string]collectorHealth) map[string]collectorHealth {
+		enrichmentHealthMu.RLock()
+		base["service_enrichment"] = enrichmentHealth
+		enrichmentHealthMu.RUnlock()
+		return base
+	}
 	var scanEngine ScanEngine = NewNativeEngine()
 	augmentWithUDP := func(ctx context.Context, requests []PortScanRequest, primary EngineScanResult) (EngineScanResult, error) {
 		if !udpScanning.Load() {
@@ -674,6 +734,20 @@ func main() {
 		}
 		return targetWithinRange(target, scanRange)
 	}
+	var collectorRevision atomic.Value
+	collectorRevision.Store("")
+	var collectors *identityCollectorManager
+	publishEnrichmentConfig := func() {
+		if collectors == nil {
+			return
+		}
+		if err := mqttClient.PublishReportedConfig(
+			collectorRevision.Load().(string), collectors.Effective(), combinedHealth(collectors.Health()),
+			udpScanning.Load(), automaticTCPContent.Load(), nil, nil,
+		); err != nil {
+			log.Printf("ERROR: Publish service enrichment health: %v", err)
+		}
+	}
 	var scheduler *ScanScheduler
 	scheduler = NewScanScheduler(mqttClient.HasApproval, validateTarget, func(ctx context.Context, job ScanJob) error {
 		var err error
@@ -682,21 +756,24 @@ func main() {
 			if err == nil {
 				err = publishCurrentState()
 			}
+			if err != nil {
+				failure := safeTCPContentFailure(err)
+				setEnrichmentHealth("degraded", failure.detail)
+				mqttClient.PublishScanOutcome("failed", failure.code, failure.message, failure.detail)
+			} else {
+				setEnrichmentHealth("running", "")
+				mqttClient.PublishScanOutcome("success", "", "Content inspection completed successfully", "Structured TLS and HTTP observations were reconciled with the latest response.")
+			}
+			publishEnrichmentConfig()
 		} else if job.Kind == ScanJobTargeted {
 			err = doTargetedScan(ctx, job)
 		} else {
 			err = doRoutineScan(ctx, job)
 			if err == nil && automaticTCPContent.Load() {
-				rows, queryErr := db.Query(`SELECT h.mac, h.ip, p.port FROM hosts h JOIN ports p ON p.mac=h.mac WHERE h.is_current=1 AND p.protocol='tcp' AND p.state='open' AND p.port IN (80,443)`)
-				if queryErr == nil {
-					for rows.Next() {
-						var mac, ip string
-						var port int
-						if rows.Scan(&mac, &ip, &port) == nil {
-							_, _ = scheduler.EnqueueTCPContent(mac, ip, port, "automatic")
-						}
-					}
-					rows.Close()
+				if _, queueErr := enqueueAutomaticTCPContent(db, scheduler); queueErr != nil {
+					setEnrichmentHealth("degraded", "Automatic content inspections could not be queued.")
+					log.Printf("Automatic TCP content queueing failed: %v", queueErr)
+					publishEnrichmentConfig()
 				}
 			}
 		}
@@ -709,15 +786,12 @@ func main() {
 	scheduler.Start()
 	defer scheduler.Stop()
 
-	var collectorRevision atomic.Value
-	collectorRevision.Store("")
-	var collectors *identityCollectorManager
 	publishCollectorState := func() {
 		if err := publishCurrentState(); err != nil {
 			log.Printf("ERROR: Publish state after identity collection: %v", err)
 		}
 		if err := mqttClient.PublishReportedConfig(
-			collectorRevision.Load().(string), collectors.Effective(), collectors.Health(), udpScanning.Load(), automaticTCPContent.Load(), nil, nil,
+			collectorRevision.Load().(string), collectors.Effective(), combinedHealth(collectors.Health()), udpScanning.Load(), automaticTCPContent.Load(), nil, nil,
 		); err != nil {
 			log.Printf("ERROR: Publish collector configuration: %v", err)
 		}
@@ -745,7 +819,7 @@ func main() {
 		if err := publishCurrentState(); err != nil {
 			log.Printf("ERROR: Publish state after configuration change: %v", err)
 		}
-		return mqttClient.PublishReportedConfig(config.Revision, collectors.Effective(), collectors.Health(), udpScanning.Load(), automaticTCPContent.Load(), nil, unsupported)
+		return mqttClient.PublishReportedConfig(config.Revision, collectors.Effective(), combinedHealth(collectors.Health()), udpScanning.Load(), automaticTCPContent.Load(), nil, unsupported)
 	}); err != nil {
 		log.Fatalf("Subscribe to desired scanner configuration: %v", err)
 	}

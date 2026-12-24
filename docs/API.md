@@ -282,7 +282,8 @@ must ignore unknown capability names.
 
 Frontend `1.2.0b4` additionally requires the `home_assistant_registry`,
 `udp_state_scan`, and `tcp_content_scan` capabilities and therefore pairs with
-backend `1.2.0-rc.6` or newer.
+backend `1.2.0-rc.6` or newer. Backends implementing structured observations
+from content jobs additionally advertise `service_enrichment`.
 
 The retained state payload adds a selected identity and at most 16 active
 observations per host:
@@ -315,6 +316,17 @@ Values are UTF-8 text limited to 256 bytes; evidence is a JSON object limited
 to 2,048 encoded bytes. A host payload is limited to 16 active observations,
 ordered by display priority, confidence, and recency. The database may retain
 up to 64 active or historical observations per host.
+
+An HTTP(S) content job also records bounded, transient service observations
+without sending another request. TLS observations use the kinds
+`certificate_dns_name`, `certificate_ip_address`, `certificate_common_name`,
+and `certificate_issuer`; the bounded HTTP `Server` value uses `service`.
+Certificate claims are deliberately not display-name candidates. Evidence
+identifies the handler, port, and source field. After each successful
+inspection, observations from that endpoint which were not present in the new
+response are deactivated rather than left current until their TTL expires.
+Endpoint observations use an internal `tcp:<port>` scope so identical values
+reported by ports 80 and 443 remain independent.
 
 Home Assistant publishes the complete retained desired configuration to
 `fortag/scanners/{scanner_uuid}/desired/config` at QoS 1:
@@ -351,11 +363,13 @@ configuration. It publishes retained reported configuration at QoS 1:
     "udp_payload_bytes": 1,
     "tcp_content_ports": [80,443],
     "tcp_content_max_bytes": 4096,
-    "tcp_content_display_bytes": 13312
+    "tcp_content_display_bytes": 13312,
+    "tcp_content_cooldown_seconds": 300
   },
   "collector_health": {
     "mdns": {"status":"running","updated_at":"2026-11-13T12:00:00Z"},
-    "ssdp": {"status":"running","updated_at":"2026-11-13T12:00:00Z"}
+    "ssdp": {"status":"running","updated_at":"2026-11-13T12:00:00Z"},
+    "service_enrichment": {"status":"running","updated_at":"2026-11-13T12:00:00Z"}
   },
   "errors": {},
   "unsupported": [],
@@ -389,7 +403,12 @@ not an exhaustive list of virtual hosts accepted by the service. The command
 payload contains `command_id`, `mac`,
 `ip`, and `port`; its enqueue result uses the same bounded `details.job_id` and
 `details.queue_position` fields as `scan_target`. Progress uses
-`scanning_tcp_content`; the active job includes its `port`.
+`scanning_tcp_content`; the active job includes its `port`. A completed
+endpoint enters a five-minute cooldown shared by manual and automatic
+requests. Completion and bounded failure categories are published through the
+ordinary progress outcome fields; the reported `service_enrichment` health is
+`degraded` after a collection, persistence, reconciliation, or queueing
+failure and returns to `running` after a successful inspection.
 
 Home Assistant publishes convergent device-registry knowledge to
 `fortag/scanners/{scanner_uuid}/desired/identity` at QoS 1 with retain enabled:

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -91,7 +92,8 @@ func collectHTTPContent(ctx context.Context, db *sql.DB, job ScanJob, scheme, ta
 	contentType, contentTypeTruncated := safeHTTPMetadataText(resp.Header.Get("Content-Type"), tcpContentTypeDisplayLimit)
 	truncated = truncated || statusTruncated || contentTypeTruncated
 	metadata := tlsCertificateSummary(resp.TLS)
-	collectedAt := time.Now().UTC().Format(time.RFC3339)
+	collectedAtTime := time.Now().UTC()
+	collectedAt := collectedAtTime.Format(time.RFC3339)
 	detail := fmt.Sprintf("[%s] %s %s; content-type=%s; collected=%s; truncated=%t", "fortag-"+scheme, scheme, status, contentType, collectedAt, truncated)
 	if metadata != "" {
 		detail += "\n" + metadata
@@ -125,7 +127,103 @@ func collectHTTPContent(ctx context.Context, db *sql.DB, job ScanJob, scheme, ta
 	if rows != 1 {
 		return errors.New("open port changed before content could be saved")
 	}
+	if err := persistServiceObservations(db, job, scheme, resp, collectedAtTime); err != nil {
+		return fmt.Errorf("content was saved but structured service observations failed: %w", err)
+	}
 	return nil
+}
+
+func persistServiceObservations(db *sql.DB, job ScanJob, scheme string, resp *http.Response, observedAt time.Time) error {
+	type candidate struct {
+		source, kind, value, field string
+		confidence                 int
+	}
+	candidates := make([]candidate, 0, tcpCertNameLimit+4)
+	if server, _ := safeHTTPMetadataText(resp.Header.Get("Server"), tcpCertValueLimit); server != "" {
+		candidates = append(candidates, candidate{"http", "service", server, "server_header", 30})
+	}
+	if resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0 {
+		leaf := resp.TLS.PeerCertificates[0]
+		for _, name := range boundedCertificateValueList(leaf.DNSNames, tcpCertSANSectionLimit) {
+			candidates = append(candidates, candidate{"tls", "certificate_dns_name", name, "dns_san", 40})
+		}
+		ips := make([]string, 0, len(leaf.IPAddresses))
+		for _, ip := range leaf.IPAddresses {
+			ips = append(ips, ip.String())
+		}
+		for _, ip := range boundedCertificateValueList(ips, tcpCertSANSectionLimit) {
+			candidates = append(candidates, candidate{"tls", "certificate_ip_address", ip, "ip_san", 45})
+		}
+		if commonName := safeCertificateText(leaf.Subject.CommonName); commonName != "" {
+			candidates = append(candidates, candidate{"tls", "certificate_common_name", commonName, "common_name", 30})
+		}
+		if issuer := safeCertificateText(leaf.Issuer.String()); issuer != "" {
+			candidates = append(candidates, candidate{"tls", "certificate_issuer", issuer, "issuer", 20})
+		}
+	}
+	runID := strings.TrimSpace(job.ID)
+	if runID == "" {
+		runID = fmt.Sprintf("content-%d", observedAt.UnixNano())
+	}
+	for _, item := range candidates {
+		evidence, err := json.Marshal(map[string]any{"field": item.field, "handler": scheme, "port": job.Port})
+		if err != nil {
+			return err
+		}
+		if err := upsertIdentityObservation(db, IdentityObservation{
+			MAC: job.MAC, Source: item.source, Kind: item.kind, Scope: tcpContentObservationScope(job.Port), Value: item.value,
+			Confidence: item.confidence, Stability: "transient", EvidenceJSON: string(evidence),
+			ObservedAddress: job.IP, CollectionRun: runID,
+		}, observedAt); err != nil {
+			return err
+		}
+	}
+	return deactivateStaleServiceObservations(db, job.MAC, job.Port, scheme, runID)
+}
+
+func deactivateStaleServiceObservations(db *sql.DB, mac string, port int, scheme, currentRun string) error {
+	rows, err := db.Query(`SELECT id, COALESCE(collection_run, '')
+		FROM identity_observations
+		WHERE mac=? AND scope=? AND active=1
+		AND (source='http' OR (?='https' AND source='tls'))`,
+		strings.ToUpper(strings.TrimSpace(mac)), tcpContentObservationScope(port), scheme)
+	if err != nil {
+		return fmt.Errorf("read prior service observations: %w", err)
+	}
+	type priorObservation struct {
+		id  int64
+		run string
+	}
+	var stale []priorObservation
+	for rows.Next() {
+		var id int64
+		var run string
+		if err := rows.Scan(&id, &run); err != nil {
+			rows.Close()
+			return fmt.Errorf("read prior service observation: %w", err)
+		}
+		if run != currentRun {
+			stale = append(stale, priorObservation{id: id, run: run})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("read prior service observations: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close prior service observations: %w", err)
+	}
+	for _, observation := range stale {
+		if _, err := db.Exec(`UPDATE identity_observations SET active=0
+			WHERE id=? AND active=1 AND COALESCE(collection_run, '')=?`, observation.id, observation.run); err != nil {
+			return fmt.Errorf("deactivate stale service observation: %w", err)
+		}
+	}
+	return nil
+}
+
+func tcpContentObservationScope(port int) string {
+	return fmt.Sprintf("tcp:%d", port)
 }
 
 func tlsCertificateSummary(state *tls.ConnectionState) string {
@@ -160,23 +258,34 @@ func tlsCertificateSummary(state *tls.ConnectionState) string {
 }
 
 func boundedCertificateValues(values []string, byteLimit int) string {
+	return strings.Join(boundedCertificateValueList(values, byteLimit), ", ")
+}
+
+func boundedCertificateValueList(values []string, byteLimit int) []string {
 	unique := make(map[string]bool, len(values))
 	result := make([]string, 0, min(len(values), tcpCertNameLimit))
+	used := 0
 	for _, value := range values {
 		value = safeCertificateText(value)
 		if value == "" || unique[value] {
 			continue
 		}
+		separator := 0
+		if len(result) > 0 {
+			separator = 2
+		}
+		if used+separator+len(value) > byteLimit {
+			continue
+		}
 		unique[value] = true
 		result = append(result, value)
+		used += separator + len(value)
+		if len(result) == tcpCertNameLimit {
+			break
+		}
 	}
 	sort.Strings(result)
-	if len(result) > tcpCertNameLimit {
-		result = result[:tcpCertNameLimit]
-	}
-	joined := strings.Join(result, ", ")
-	joined, _ = truncateUTF8(joined, byteLimit)
-	return strings.TrimSuffix(joined, ", ")
+	return result
 }
 
 func safeCertificateText(value string) string {

@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -108,6 +109,7 @@ func TestCollectTCPContentRejectsMismatchedHostIP(t *testing.T) {
 func TestCollectHTTPSContentIncludesDefaultCertificateDetails(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/"+strings.Repeat("x", tcpDisplayLimit))
+		w.Header().Set("Server", "fixture-server")
 		_, _ = w.Write([]byte("secure device"))
 	}))
 	defer server.Close()
@@ -144,5 +146,163 @@ func TestCollectHTTPSContentIncludesDefaultCertificateDetails(t *testing.T) {
 	}
 	if len(content) > tcpDisplayLimit {
 		t.Fatalf("display content has %d bytes, limit is %d", len(content), tcpDisplayLimit)
+	}
+	rows, err := db.Query(`SELECT source, kind, display_value, evidence_json
+		FROM identity_observations WHERE mac=? AND source IN ('tls', 'http')`, mac)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	found := map[string]string{}
+	for rows.Next() {
+		var source, kind, value, evidence string
+		if err := rows.Scan(&source, &kind, &value, &evidence); err != nil {
+			t.Fatal(err)
+		}
+		found[source+":"+kind] = value
+		if !strings.Contains(evidence, `"port":`) || !strings.Contains(evidence, `"handler":"https"`) {
+			t.Fatalf("observation evidence is incomplete: %s", evidence)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if found["http:service"] != "fixture-server" {
+		t.Fatalf("HTTP service observation = %q", found["http:service"])
+	}
+	if _, ok := found["tls:certificate_issuer"]; !ok {
+		t.Fatalf("TLS issuer observation missing: %#v", found)
+	}
+	selected, err := selectDisplayIdentity(db, mac, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if selected.Source != "address" || selected.Value != host {
+		t.Fatalf("certificate metadata changed display identity: %#v", selected)
+	}
+}
+
+func TestServiceEnrichmentDeactivatesValuesMissingFromNextCollection(t *testing.T) {
+	db, err := initDB(filepath.Join(t.TempDir(), "reconcile-content.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mac, host := "00:11:22:33:44:55", "192.168.1.5"
+	if _, err := db.Exec("INSERT INTO hosts (mac, ip) VALUES (?, ?)", mac, host); err != nil {
+		t.Fatal(err)
+	}
+	first := &http.Response{Header: http.Header{"Server": []string{"old-server"}}}
+	if err := persistServiceObservations(db, ScanJob{ID: "run-1", MAC: mac, IP: host, Port: 80}, "http", first, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	second := &http.Response{Header: make(http.Header)}
+	if err := persistServiceObservations(db, ScanJob{ID: "run-2", MAC: mac, IP: host, Port: 80}, "http", second, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	var active int
+	if err := db.QueryRow(`SELECT count(*) FROM identity_observations
+		WHERE mac=? AND source='http' AND active=1`, mac).Scan(&active); err != nil {
+		t.Fatal(err)
+	}
+	if active != 0 {
+		t.Fatalf("active stale HTTP observations = %d", active)
+	}
+}
+
+func TestServiceEnrichmentReconcilesIdenticalValuesPerEndpoint(t *testing.T) {
+	db, err := initDB(filepath.Join(t.TempDir(), "endpoint-scopes.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mac, host := "00:11:22:33:44:55", "192.168.1.5"
+	if _, err := db.Exec("INSERT INTO hosts (mac, ip) VALUES (?, ?)", mac, host); err != nil {
+		t.Fatal(err)
+	}
+	nginx := &http.Response{Header: http.Header{"Server": []string{"nginx"}}}
+	now := time.Now().UTC()
+	if err := persistServiceObservations(db, ScanJob{ID: "http-1", MAC: mac, IP: host, Port: 80}, "http", nginx, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := persistServiceObservations(db, ScanJob{ID: "https-1", MAC: mac, IP: host, Port: 443}, "https", nginx, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := persistServiceObservations(db, ScanJob{ID: "http-2", MAC: mac, IP: host, Port: 80}, "http", &http.Response{Header: make(http.Header)}, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.Query(`SELECT scope, active FROM identity_observations
+		WHERE mac=? AND source='http' AND kind='service' AND normalized_value='nginx'
+		ORDER BY scope`, mac)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	states := map[string]bool{}
+	for rows.Next() {
+		var scope string
+		var active bool
+		if err := rows.Scan(&scope, &active); err != nil {
+			t.Fatal(err)
+		}
+		states[scope] = active
+	}
+	if states["tcp:80"] || !states["tcp:443"] || len(states) != 2 {
+		t.Fatalf("endpoint-scoped observation states = %#v", states)
+	}
+}
+
+func TestCollectHTTPContentHonorsParentDeadline(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	host, portText, _ := net.SplitHostPort(strings.TrimPrefix(server.URL, "http://"))
+	port, _ := strconv.Atoi(portText)
+	db, err := initDB(filepath.Join(t.TempDir(), "content-timeout.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mac := "00:11:22:33:44:55"
+	_, _ = db.Exec("INSERT INTO hosts (mac, ip) VALUES (?, ?)", mac, host)
+	_, _ = db.Exec("INSERT INTO ports (mac, port, protocol, state) VALUES (?, ?, 'tcp', 'open')", mac, port)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	err = collectHTTPContent(ctx, db, ScanJob{ID: "timeout", MAC: mac, IP: host, Port: port}, "http", server.URL)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("deadline error = %v", err)
+	}
+}
+
+func TestCollectHTTPSContentReportsEnrichmentFailureAfterSavingResponse(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("saved response"))
+	}))
+	defer server.Close()
+	host, portText, _ := net.SplitHostPort(strings.TrimPrefix(server.URL, "https://"))
+	port, _ := strconv.Atoi(portText)
+	db, err := initDB(filepath.Join(t.TempDir(), "enrichment-failure.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mac := "00:11:22:33:44:55"
+	_, _ = db.Exec("INSERT INTO hosts (mac, ip) VALUES (?, ?)", mac, host)
+	_, _ = db.Exec("INSERT INTO ports (mac, port, protocol, state) VALUES (?, ?, 'tcp', 'open')", mac, port)
+	if _, err := db.Exec(`CREATE TRIGGER reject_tls_observation BEFORE INSERT ON identity_observations
+		WHEN NEW.source='tls' BEGIN SELECT RAISE(FAIL, 'fixture rejection'); END`); err != nil {
+		t.Fatal(err)
+	}
+	err = collectHTTPContent(context.Background(), db, ScanJob{ID: "failed-enrichment", MAC: mac, IP: host, Port: port}, "https", server.URL)
+	if err == nil || !strings.Contains(err.Error(), "content was saved but structured service observations failed") {
+		t.Fatalf("enrichment failure = %v", err)
+	}
+	var saved string
+	if err := db.QueryRow("SELECT display_text FROM tcp_content_results WHERE mac=? AND port=?", mac, port).Scan(&saved); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(saved, "saved response") {
+		t.Fatalf("bounded response was not retained: %q", saved)
 	}
 }
