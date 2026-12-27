@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log"
 	mathrand "math/rand"
 	"net"
 	"os"
@@ -18,6 +19,10 @@ const (
 	tcpFlagRST = 0x04
 	tcpFlagSYN = 0x02
 	tcpFlagACK = 0x10
+
+	synSendRetryLimit        = 10
+	synSendRetryInitialDelay = 5 * time.Millisecond
+	synSendRetryMaxDelay     = 250 * time.Millisecond
 )
 
 type synProbe struct {
@@ -111,6 +116,8 @@ func (e *NativeEngine) scanSYNSourceBatch(ctx context.Context, requests []PortSc
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	lastSend := make(map[string]time.Time, len(requests))
+	var sendPenalty time.Duration
+	var bufferRetries int
 	for attempt := 0; attempt < retries; attempt++ {
 		statesMu.Lock()
 		pending := pendingSYNProbes(requests, ports, attempt, sequence, states)
@@ -127,17 +134,34 @@ func (e *NativeEngine) scanSYNSourceBatch(ctx context.Context, requests []PortSc
 				return nil, readErr
 			}
 			if wait := time.Until(lastSend[probe.target].Add(hostInterval)); !lastSend[probe.target].IsZero() && wait > 0 {
-				timer := time.NewTimer(wait)
-				select {
-				case <-timer.C:
-				case <-ctx.Done():
-					timer.Stop()
-					return nil, ctx.Err()
+				if err := waitForSYNRetry(ctx, wait); err != nil {
+					return nil, err
+				}
+			}
+			if sendPenalty > 0 {
+				if err := waitForSYNRetry(ctx, sendPenalty); err != nil {
+					return nil, err
 				}
 			}
 			targetIP := targetIPs[probe.target]
 			packet := tcpSYNPacket(sourceIP, targetIP, sourcePort, probe.port, synSequence(sequence, targetIP, probe.port))
-			if _, err := conn.WriteToIP(packet, &net.IPAddr{IP: targetIP}); err != nil {
+			retryCount, err := writeSYNWithRetry(ctx, func() error {
+				_, writeErr := conn.WriteToIP(packet, &net.IPAddr{IP: targetIP})
+				return writeErr
+			}, synSendRetryLimit, synSendRetryInitialDelay, synSendRetryMaxDelay)
+			if retryCount > 0 {
+				bufferRetries += retryCount
+				if bufferRetries == retryCount {
+					log.Printf("Native SYN scan transmit buffer saturated on source %s; retrying with adaptive backoff", sourceIP)
+				}
+				sendPenalty = retryDelay(retryCount, synSendRetryInitialDelay, synSendRetryMaxDelay)
+			} else if sendPenalty > 0 {
+				sendPenalty /= 2
+				if sendPenalty < synSendRetryInitialDelay {
+					sendPenalty = 0
+				}
+			}
+			if err != nil {
 				return nil, err
 			}
 			lastSend[probe.target] = time.Now()
@@ -153,6 +177,9 @@ func (e *NativeEngine) scanSYNSourceBatch(ctx context.Context, requests []PortSc
 			return nil, readErr
 		}
 	}
+	if bufferRetries > 0 {
+		log.Printf("Native SYN scan recovered from transmit buffer saturation on source %s after %d retries", sourceIP, bufferRetries)
+	}
 
 	statesMu.Lock()
 	open := make(map[string][]int, len(requests))
@@ -165,6 +192,47 @@ func (e *NativeEngine) scanSYNSourceBatch(ctx context.Context, requests []PortSc
 	}
 	statesMu.Unlock()
 	return open, nil
+}
+
+func writeSYNWithRetry(ctx context.Context, write func() error, retryLimit int, initialDelay, maxDelay time.Duration) (int, error) {
+	for retries := 0; ; retries++ {
+		err := write()
+		if err == nil {
+			return retries, nil
+		}
+		if !transientSYNWriteError(err) || retries >= retryLimit {
+			return retries, err
+		}
+		if err := waitForSYNRetry(ctx, retryDelay(retries+1, initialDelay, maxDelay)); err != nil {
+			return retries + 1, err
+		}
+	}
+}
+
+func transientSYNWriteError(err error) bool {
+	return errors.Is(err, syscall.ENOBUFS) || errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK)
+}
+
+func retryDelay(retry int, initialDelay, maxDelay time.Duration) time.Duration {
+	delay := initialDelay
+	for i := 1; i < retry && delay < maxDelay; i++ {
+		if delay > maxDelay/2 {
+			return maxDelay
+		}
+		delay *= 2
+	}
+	return min(delay, maxDelay)
+}
+
+func waitForSYNRetry(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func pendingSYNProbes(requests []PortScanRequest, ports []int, attempt int, seed uint32, states map[synProbe]byte) []synProbe {

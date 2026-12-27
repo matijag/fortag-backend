@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
+	"errors"
 	"net"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -97,5 +100,39 @@ func TestNativeWatchdogAccountsForSerialSourceGroups(t *testing.T) {
 	serial := nativeScanWatchdog(ports, 1, 500, 100, 0, []int{1, 1})
 	if serial != combined+10*time.Second {
 		t.Fatalf("combined watchdog = %s, serial watchdog = %s", combined, serial)
+	}
+}
+
+func TestSYNWriteRetriesTransientBufferExhaustion(t *testing.T) {
+	writes := 0
+	retries, err := writeSYNWithRetry(context.Background(), func() error {
+		writes++
+		if writes <= 3 {
+			return syscall.ENOBUFS
+		}
+		return nil
+	}, 5, time.Microsecond, 4*time.Microsecond)
+	if err != nil || retries != 3 || writes != 4 {
+		t.Fatalf("writes = %d, retries = %d, err = %v", writes, retries, err)
+	}
+}
+
+func TestSYNWriteStopsAfterBoundedRetries(t *testing.T) {
+	writes := 0
+	retries, err := writeSYNWithRetry(context.Background(), func() error {
+		writes++
+		return syscall.ENOBUFS
+	}, 2, time.Microsecond, time.Microsecond)
+	if !errors.Is(err, syscall.ENOBUFS) || retries != 2 || writes != 3 {
+		t.Fatalf("writes = %d, retries = %d, err = %v", writes, retries, err)
+	}
+}
+
+func TestSYNWriteRetryHonorsCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	retries, err := writeSYNWithRetry(ctx, func() error { return syscall.EAGAIN }, 5, time.Second, time.Second)
+	if !errors.Is(err, context.Canceled) || retries != 1 {
+		t.Fatalf("retries = %d, err = %v", retries, err)
 	}
 }

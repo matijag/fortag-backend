@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -27,6 +28,11 @@ func TestSafeScanFailureDoesNotExposeRawError(t *testing.T) {
 	timeout := safeScanFailure("port_scan", context.DeadlineExceeded)
 	if timeout.code != "port_scan_timeout" {
 		t.Fatalf("timeout report = %#v", timeout)
+	}
+
+	resource := safeScanFailure("port_scan", &EngineError{Kind: EngineErrorExecution, Err: syscall.ENOBUFS})
+	if resource.code != "port_scan_resource_exhausted" || strings.Contains(resource.detail, "sendto") {
+		t.Fatalf("resource report = %#v", resource)
 	}
 }
 

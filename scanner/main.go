@@ -43,6 +43,13 @@ func safeScanFailure(operation string, err error) scanFailure {
 	if errors.Is(err, context.DeadlineExceeded) {
 		kind = EngineErrorTimeout
 	}
+	if operation == "port_scan" && transientSYNWriteError(err) {
+		return scanFailure{
+			"port_scan_resource_exhausted",
+			"Port scan could not access network resources",
+			"The scanner host's network transmit buffer remained full after bounded retries.",
+		}
+	}
 	switch kind {
 	case EngineErrorValidation:
 		return scanFailure{operation + "_invalid", label + " configuration was rejected", "The target or scanner settings are invalid."}
