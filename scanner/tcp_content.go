@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -49,23 +50,93 @@ func collectTCPContent(ctx context.Context, db *sql.DB, job ScanJob) error {
 	return collectHTTPContent(ctx, db, job, scheme, fmt.Sprintf("%s://%s/", scheme, net.JoinHostPort(job.IP, fmt.Sprint(job.Port))))
 }
 
+func certificateWarning(state *tls.ConnectionState, address string, now time.Time) string {
+	if state == nil || len(state.PeerCertificates) == 0 {
+		return ""
+	}
+	leaf := state.PeerCertificates[0]
+	var problems []string
+	if now.After(leaf.NotAfter) {
+		problems = append(problems, "certificate expired")
+	} else if now.Before(leaf.NotBefore) {
+		problems = append(problems, "certificate is not yet valid")
+	}
+	if leaf.VerifyHostname(address) != nil {
+		problems = append(problems, "IP address does not match")
+	}
+	chain := x509.NewCertPool()
+	for _, cert := range state.PeerCertificates[1:] {
+		chain.AddCert(cert)
+	}
+	if _, err := leaf.Verify(x509.VerifyOptions{Intermediates: chain, CurrentTime: now}); err != nil {
+		var untrusted x509.UnknownAuthorityError
+		if errors.As(err, &untrusted) {
+			problems = append(problems, "untrusted issuer")
+		} else if len(problems) == 0 {
+			problems = append(problems, "certificate chain verification failed")
+		}
+	}
+	if len(problems) == 0 {
+		return ""
+	}
+	return "TLS WARNING — standard verification would fail for this IP: " + strings.Join(problems, ", ")
+}
+
+type savedInspectionError struct {
+	err error
+}
+
+func (e *savedInspectionError) Error() string { return e.err.Error() }
+func (e *savedInspectionError) Unwrap() error { return e.err }
+
 func collectHTTPContent(ctx context.Context, db *sql.DB, job ScanJob, scheme, targetURL string) error {
 	requestCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	// The handshake can fail after the peer sends its certificate. A buffered
+	// channel also handles a transport that finishes after request cancellation.
+	presented := make(chan tls.ConnectionState, 1)
 	transport := &http.Transport{
 		Proxy:               nil,
 		DialContext:         (&net.Dialer{Timeout: 2 * time.Second}).DialContext,
-		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true}, // Local devices commonly use self-signed certificates.
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: true, // Inspect local certificates and report verification separately.
+			VerifyConnection: func(state tls.ConnectionState) error {
+				select {
+				case presented <- state:
+				default:
+				}
+				return nil
+			},
+		},
 		TLSHandshakeTimeout: 2 * time.Second,
 		DisableKeepAlives:   true,
 	}
-	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return err
 	}
-	resp, err := client.Do(req)
+	// Client.Do parses Location before calling CheckRedirect. Keep the original
+	// response even when the device supplies a malformed redirect destination.
+	resp, err := transport.RoundTrip(req)
 	if err != nil {
+		if scheme == "https" {
+			select {
+			case state := <-presented:
+				warning := "TLS WARNING — HTTPS request failed after the certificate was received"
+				if !state.HandshakeComplete {
+					warning = "TLS WARNING — certificate received but the TLS handshake failed"
+				}
+				if verification := certificateWarning(&state, job.IP, time.Now()); verification != "" {
+					warning += "\n" + verification
+				}
+				detail := warning + "\n" + tlsCertificateSummary(&state)
+				if saveErr := saveTCPContent(db, job, scheme, "HTTPS failed", false, detail); saveErr != nil {
+					return fmt.Errorf("save certificate after failed request: %w", saveErr)
+				}
+				return &savedInspectionError{fmt.Errorf("certificate saved after HTTPS failure: %w", err)}
+			default:
+			}
+		}
 		return fmt.Errorf("%s request failed: %w", scheme, err)
 	}
 	defer resp.Body.Close()
@@ -94,24 +165,35 @@ func collectHTTPContent(ctx context.Context, db *sql.DB, job ScanJob, scheme, ta
 	metadata := tlsCertificateSummary(resp.TLS)
 	collectedAtTime := time.Now().UTC()
 	collectedAt := collectedAtTime.Format(time.RFC3339)
-	detail := fmt.Sprintf("[%s] %s %s; content-type=%s; collected=%s; truncated=%t", "fortag-"+scheme, scheme, status, contentType, collectedAt, truncated)
-	if metadata != "" {
-		detail += "\n" + metadata
-	}
-	if safe != "" {
-		detail += "\nResponse body:\n" + safe
-	}
-	if len(detail) > tcpDisplayLimit {
-		truncated = true
-		detail = fmt.Sprintf("[%s] %s %s; content-type=%s; collected=%s; truncated=true", "fortag-"+scheme, scheme, status, contentType, collectedAt)
+	warning := certificateWarning(resp.TLS, job.IP, collectedAtTime)
+	formatDetail := func() string {
+		detail := fmt.Sprintf("[fortag-%s] %s %s; content-type=%s; collected=%s; truncated=%t", scheme, scheme, status, contentType, collectedAt, truncated)
+		if warning != "" {
+			detail = warning + "\n" + detail
+		}
 		if metadata != "" {
 			detail += "\n" + metadata
 		}
 		if safe != "" {
 			detail += "\nResponse body:\n" + safe
 		}
-		detail, _ = truncateUTF8(detail, tcpDisplayLimit)
+		return detail
 	}
+	detail := formatDetail()
+	if len(detail) > tcpDisplayLimit {
+		truncated = true
+		detail, _ = truncateUTF8(formatDetail(), tcpDisplayLimit)
+	}
+	if err := saveTCPContent(db, job, scheme, status, truncated, detail); err != nil {
+		return err
+	}
+	if err := persistServiceObservations(db, job, scheme, resp, collectedAtTime); err != nil {
+		return &savedInspectionError{fmt.Errorf("content was saved but structured service observations failed: %w", err)}
+	}
+	return nil
+}
+
+func saveTCPContent(db *sql.DB, job ScanJob, scheme, status string, truncated bool, detail string) error {
 	result, err := db.Exec(`INSERT INTO tcp_content_results
 		(mac, port, handler, collected_at, status, truncated, display_text)
 		SELECT ?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?
@@ -126,9 +208,6 @@ func collectHTTPContent(ctx context.Context, db *sql.DB, job ScanJob, scheme, ta
 	rows, _ := result.RowsAffected()
 	if rows != 1 {
 		return errors.New("open port changed before content could be saved")
-	}
-	if err := persistServiceObservations(db, job, scheme, resp, collectedAtTime); err != nil {
-		return fmt.Errorf("content was saved but structured service observations failed: %w", err)
 	}
 	return nil
 }

@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"strings"
@@ -72,6 +73,22 @@ func safeTCPContentFailure(err error) scanFailure {
 	}
 	if errors.Is(err, context.Canceled) {
 		return scanFailure{"tcp_content_cancelled", "Content inspection was cancelled", "The scanner stopped the bounded inspection before it completed."}
+	}
+	var saved *savedInspectionError
+	if errors.As(err, &saved) && strings.HasPrefix(saved.Error(), "certificate saved after HTTPS failure") {
+		return scanFailure{
+			"tcp_content_https_incomplete",
+			"HTTPS inspection incomplete",
+			"Fortag saved the certificate. Open Details for the TLS warning and certificate information.",
+		}
+	}
+	var remoteError *net.OpError
+	if errors.As(err, &remoteError) && remoteError.Op == "remote error" && remoteError.Err != nil && remoteError.Err.Error() == "tls: handshake failure" {
+		return scanFailure{
+			"tcp_content_tls_handshake_failed",
+			"HTTPS inspection failed on TCP 443",
+				"The device rejected the TLS handshake before Fortag could collect the certificate or HTTP response.",
+		}
 	}
 	message := err.Error()
 	if strings.Contains(message, "not a detected TCP port") || strings.Contains(message, "currently open port") || strings.Contains(message, "does not match the detected host") {
@@ -760,8 +777,12 @@ func main() {
 		var err error
 		if job.Kind == ScanJobTCPContent {
 			err = collectTCPContent(ctx, db, job)
-			if err == nil {
-				err = publishCurrentState()
+			var saved *savedInspectionError
+			if err == nil || errors.As(err, &saved) {
+				if publishErr := publishCurrentState(); publishErr != nil {
+					log.Printf("Failed to publish inspection data: %v", publishErr)
+					err = publishErr
+				}
 			}
 			if err != nil {
 				failure := safeTCPContentFailure(err)

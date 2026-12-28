@@ -64,6 +64,100 @@ func TestCollectTCPContentStoresBoundedHTTPResult(t *testing.T) {
 	}
 }
 
+func TestInspectKeepsResponseWithMalformedRedirect(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "https://192.168.200.246:80:443")
+		w.Header().Set("Server", "fixture-server")
+		w.WriteHeader(http.StatusFound)
+		_, _ = w.Write([]byte("Redirecting"))
+	}))
+	defer server.Close()
+	db, err := initDB(filepath.Join(t.TempDir(), "redirect.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	job := ScanJob{MAC: "00:11:22:33:44:55", IP: "192.168.200.246", Port: 80}
+	if _, err := db.Exec("INSERT INTO hosts (mac, ip) VALUES (?, ?)", job.MAC, job.IP); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO ports (mac, port, protocol, state) VALUES (?, ?, 'tcp', 'open')", job.MAC, job.Port); err != nil {
+		t.Fatal(err)
+	}
+	if err := collectHTTPContent(context.Background(), db, job, "http", server.URL); err != nil {
+		t.Fatal(err)
+	}
+	hosts, err := getAllScanResults(db, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hosts) != 1 || len(hosts[0].Ports) != 1 || !strings.Contains(hosts[0].Ports[0].Scripts, "302 Found") ||
+		!strings.Contains(hosts[0].Ports[0].Scripts, "Redirecting") {
+		t.Fatalf("missing original redirect response in panel data: %#v", hosts)
+	}
+}
+
+func TestInspectReportsRejectedTLSHandshake(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.NotFoundHandler())
+	server.TLS = &tls.Config{
+		// The fixture has an RSA certificate, so this ECDSA-only suite
+		// forces the server to send a handshake failure alert.
+		MaxVersion:   tls.VersionTLS12,
+		CipherSuites: []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256},
+	}
+	server.StartTLS()
+	defer server.Close()
+	err := collectHTTPContent(context.Background(), nil, ScanJob{Port: 443}, "https", server.URL)
+	if err == nil {
+		t.Fatal("expected TLS handshake failure")
+	}
+	if report := safeTCPContentFailure(err); report.code != "tcp_content_tls_handshake_failed" {
+		t.Fatalf("unexpected report %#v for %v", report, err)
+	}
+}
+
+func TestInspectSavesCertificateWhenHandshakeFailsAfterPresentation(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.NotFoundHandler())
+	server.TLS = &tls.Config{MaxVersion: tls.VersionTLS12, ClientAuth: tls.RequireAnyClientCert}
+	server.StartTLS()
+	defer server.Close()
+	db, err := initDB(filepath.Join(t.TempDir(), "partial-tls.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	job := ScanJob{MAC: "00:11:22:33:44:55", IP: "127.0.0.1", Port: 443}
+	if _, err := db.Exec("INSERT INTO hosts (mac, ip) VALUES (?, ?)", job.MAC, job.IP); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO ports (mac, port, protocol, state) VALUES (?, ?, 'tcp', 'open')", job.MAC, job.Port); err != nil {
+		t.Fatal(err)
+	}
+	err = collectHTTPContent(context.Background(), db, job, "https", server.URL)
+	var saved *savedInspectionError
+	if !errors.As(err, &saved) {
+		t.Fatalf("expected a saved certificate and handshake failure, got %v", err)
+	}
+	hosts, err := getAllScanResults(db, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	detail := hosts[0].Ports[0].Scripts
+	if !strings.HasPrefix(detail, "TLS WARNING —") || !strings.Contains(detail, "Valid until:") ||
+		!strings.Contains(detail, "untrusted issuer") {
+		t.Fatalf("missing warning or certificate details: %s", detail)
+	}
+}
+
+func TestCertificateWarningReportsExpiryAndIPMismatch(t *testing.T) {
+	now := time.Now()
+	leaf := &x509.Certificate{NotBefore: now.Add(-2*time.Hour), NotAfter: now.Add(-time.Hour)}
+	warning := certificateWarning(&tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf}}, "192.168.1.1", now)
+	if !strings.Contains(warning, "certificate expired") || !strings.Contains(warning, "IP address does not match") {
+		t.Fatalf("unexpected warning: %s", warning)
+	}
+}
+
 func TestTLSCertificateSummaryBoundsSectionsAndSanitizesControls(t *testing.T) {
 	names := make([]string, 0, tcpCertNameLimit)
 	for i := 0; i < tcpCertNameLimit; i++ {
