@@ -117,6 +117,11 @@ that broker configuration in production.
 
 ## Release image
 
+The release script runs the full backend suite through the maintainer's
+ReportPortal runner before building the image. Prepared checkouts configure
+the runner locally. For another checkout, set `FORTAG_TEST_RUNNER` to the
+absolute path of the maintainer's `run_tests.sh`.
+
 To build and push a multi-platform image, authenticate to Docker Hub and
 provide the image name explicitly:
 

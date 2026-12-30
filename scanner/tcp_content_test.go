@@ -97,6 +97,47 @@ func TestInspectKeepsResponseWithMalformedRedirect(t *testing.T) {
 	}
 }
 
+func TestSavedHTTPSDetailsShowExpiryAndFailedRetry(t *testing.T) {
+	db, err := initDB(filepath.Join(t.TempDir(), "saved-https.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	job := ScanJob{MAC: "00:11:22:33:44:55", IP: "192.168.200.183", Port: 443}
+	if _, err := db.Exec("INSERT INTO hosts (mac, ip) VALUES (?, ?)", job.MAC, job.IP); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO ports (mac, port, protocol, state) VALUES (?, 80, 'tcp', 'open'), (?, 443, 'tcp', 'open')", job.MAC, job.MAC); err != nil {
+		t.Fatal(err)
+	}
+	previous := `[fortag-https] https 200 OK; collected=2026-12-23T11:00:40Z
+TLS certificate returned for the IP connection:
+Legacy common name: localhost
+Valid from: 1970-01-01T00:00:15Z
+Valid until: 1979-12-30T00:00:15Z
+Response body:
+Advertised IP addresses: 192.168.200.183`
+	if err := saveTCPContent(db, job, "https", "200 OK", false, previous); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordInspectionFailure(db, job, "https", context.DeadlineExceeded); err != nil {
+		t.Fatal(err)
+	}
+	hosts, err := getAllScanResults(db, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hosts) != 1 || len(hosts[0].Ports) != 2 || hosts[0].Ports[0].Scripts != "" {
+		t.Fatalf("unexpected port results: %#v", hosts)
+	}
+	details := hosts[0].Ports[1].Scripts
+	for _, expected := range []string{inspectionFailurePrefix, "TLS WARNING", "certificate expired", "no matching IP address", previous} {
+		if !strings.Contains(details, expected) {
+			t.Fatalf("missing %q in %s", expected, details)
+		}
+	}
+}
+
 func TestInspectReportsRejectedTLSHandshake(t *testing.T) {
 	server := httptest.NewUnstartedServer(http.NotFoundHandler())
 	server.TLS = &tls.Config{

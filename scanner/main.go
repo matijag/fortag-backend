@@ -87,7 +87,7 @@ func safeTCPContentFailure(err error) scanFailure {
 		return scanFailure{
 			"tcp_content_tls_handshake_failed",
 			"HTTPS inspection failed on TCP 443",
-				"The device rejected the TLS handshake before Fortag could collect the certificate or HTTP response.",
+			"The device rejected the TLS handshake before Fortag could collect the certificate or HTTP response.",
 		}
 	}
 	message := err.Error()
@@ -288,7 +288,7 @@ func getAllScanResults(db *sql.DB, includeUDP bool) ([]ScanResult, error) {
 		// Get ports
 		log.Printf("DEBUG: DB query starting in getAllScanResults (SELECT ports for MAC: %s)", r.MAC)
 		pRows, err := db.Query(`SELECT p.port, p.protocol, p.service, p.state,
-			COALESCE(c.display_text, p.script_data), p.acknowledged
+			COALESCE(c.display_text, p.script_data), p.acknowledged, c.status
 			FROM ports p LEFT JOIN tcp_content_results c
 			ON c.mac=p.mac AND c.port=p.port AND p.protocol='tcp'
 			WHERE p.mac = ? AND ((p.protocol = 'tcp' AND p.state = 'open') OR (p.protocol = 'udp' AND ?))
@@ -297,8 +297,8 @@ func getAllScanResults(db *sql.DB, includeUDP bool) ([]ScanResult, error) {
 		if err == nil {
 			for pRows.Next() {
 				var p PortResult
-				var sv, st, sd sql.NullString
-				if err := pRows.Scan(&p.Port, &p.Protocol, &sv, &st, &sd, &p.IsAcknowledged); err == nil {
+				var sv, st, sd, inspectionStatus sql.NullString
+				if err := pRows.Scan(&p.Port, &p.Protocol, &sv, &st, &sd, &p.IsAcknowledged, &inspectionStatus); err == nil {
 					p.Service = sv.String
 					if p.Service != "" {
 						p.ServiceSource = "scanner"
@@ -311,6 +311,22 @@ func getAllScanResults(db *sql.DB, includeUDP bool) ([]ScanResult, error) {
 					}
 					p.State = st.String
 					p.Scripts = sd.String
+					var warning string
+					if p.Port == 443 && inspectionStatus.Valid {
+						warning = storedCertificateWarning(p.Scripts, r.IP, time.Now())
+					}
+					if strings.HasPrefix(inspectionStatus.String, inspectionFailurePrefix) {
+						if p.Scripts != "" {
+							p.Scripts = "Previous inspection result:\n" + p.Scripts
+						}
+						p.Scripts = inspectionStatus.String + "\n" + p.Scripts
+					}
+					if warning != "" {
+						p.Scripts = warning + "\n" + p.Scripts
+					}
+					if inspectionStatus.Valid {
+						p.Scripts, _ = truncateUTF8(p.Scripts, tcpDisplayLimit)
+					}
 					r.Ports = append(r.Ports, p)
 				} else {
 					log.Printf("ERROR: Failed to scan port row for %s: %v", r.MAC, err)

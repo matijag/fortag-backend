@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+cd "$(dirname "$0")"
 
 channel="${1:-}"
 version="${2:-}"
@@ -32,6 +33,13 @@ case "$channel" in
     exit 2
     ;;
 esac
+
+runner="${FORTAG_TEST_RUNNER:-$(git config --local --get fortag.testRunner || true)}"
+if [[ ! -x "$runner" ]]; then
+  echo "Set FORTAG_TEST_RUNNER to the absolute path of the maintainer's run_tests.sh." >&2
+  exit 1
+fi
+"$runner" --backend "$PWD"
 
 builder="fortag-backend-builder"
 if docker buildx inspect "$builder" >/dev/null 2>&1; then

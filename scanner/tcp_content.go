@@ -47,7 +47,71 @@ func collectTCPContent(ctx context.Context, db *sql.DB, job ScanJob) error {
 	if job.Port == 443 {
 		scheme = "https"
 	}
-	return collectHTTPContent(ctx, db, job, scheme, fmt.Sprintf("%s://%s/", scheme, net.JoinHostPort(job.IP, fmt.Sprint(job.Port))))
+	err := collectHTTPContent(ctx, db, job, scheme, fmt.Sprintf("%s://%s/", scheme, net.JoinHostPort(job.IP, fmt.Sprint(job.Port))))
+	var saved *savedInspectionError
+	if err == nil || errors.As(err, &saved) || errors.Is(err, context.Canceled) {
+		return err
+	}
+	if saveErr := recordInspectionFailure(db, job, scheme, err); saveErr != nil {
+		return fmt.Errorf("record failed inspection: %w", errors.Join(err, saveErr))
+	}
+	return &savedInspectionError{err}
+}
+
+const inspectionFailurePrefix = "INSPECTION FAILED — "
+
+// Keep the last response and its collection time when a later attempt fails.
+func recordInspectionFailure(db *sql.DB, job ScanJob, scheme string, err error) error {
+	failure := safeTCPContentFailure(err)
+	status := inspectionFailurePrefix + time.Now().UTC().Format(time.RFC3339) + " — " + failure.detail
+	_, saveErr := db.Exec(`INSERT INTO tcp_content_results
+		(mac, port, handler, collected_at, status, truncated, display_text)
+		SELECT ?, ?, ?, CURRENT_TIMESTAMP, ?, false, ''
+		WHERE EXISTS (SELECT 1 FROM ports p JOIN hosts h ON h.mac=p.mac
+			WHERE p.mac=? AND p.port=? AND p.protocol='tcp' AND p.state='open' AND h.ip=?)
+		ON CONFLICT(mac, port) DO UPDATE SET status=excluded.status`,
+		job.MAC, job.Port, scheme, status, job.MAC, job.Port, job.IP)
+	return saveErr
+}
+
+// Older HTTPS summaries contain the validity dates and IP SANs but no
+// verification result. Only read the certificate section, never the body.
+func storedCertificateWarning(detail, address string, now time.Time) string {
+	header, _, _ := strings.Cut(detail, "\nResponse body:\n")
+	if !strings.HasPrefix(header, "[fortag-https] ") {
+		return ""
+	}
+	_, summary, found := strings.Cut(header, "\nTLS certificate returned for the IP connection:\n")
+	if !found {
+		return ""
+	}
+	var problems []string
+	var matched bool
+	for _, line := range strings.Split(summary, "\n") {
+		label, value, _ := strings.Cut(line, ": ")
+		switch label {
+		case "Valid from", "Valid until":
+			date, err := time.Parse(time.RFC3339, value)
+			if err == nil && label == "Valid until" && now.After(date) {
+				problems = append(problems, "certificate expired")
+			} else if err == nil && label == "Valid from" && now.Before(date) {
+				problems = append(problems, "certificate is not yet valid")
+			}
+		case "Advertised IP addresses":
+			for _, ip := range strings.Split(value, ", ") {
+				if net.ParseIP(ip).Equal(net.ParseIP(address)) {
+					matched = true
+				}
+			}
+		}
+	}
+	if !matched {
+		problems = append(problems, "no matching IP address in the saved certificate names")
+	}
+	if len(problems) == 0 {
+		return ""
+	}
+	return "TLS WARNING — saved certificate: " + strings.Join(problems, ", ")
 }
 
 func certificateWarning(state *tls.ConnectionState, address string, now time.Time) string {
